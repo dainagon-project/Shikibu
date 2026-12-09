@@ -1,0 +1,246 @@
+"""学習器の共通部品（train.py と train_dl.py の両方から使う足場）。
+
+設定の読み込み・数値の検査・引数の解釈・main の枠（SIGTERM の扱い、設定やデータの
+エラーを 1 で返す、ロックの解放）と、乱数・デバイス・進捗表示などの小さな部品を置く。
+学習の中身（損失・ネットワーク・評価）は、ここには置かない（train / train_dl 側）。
+"""
+import argparse
+import json
+import math
+import os
+import random
+import signal
+import sys
+import time
+import tomllib
+
+import numpy as np
+import torch
+
+PSV_BYTES = 40
+SCALE_BLOCK = 10_000  # eval_scale の推定に使う局面を取り出す連続ブロックの長さ（局面数）
+
+
+# ---------- 設定 ----------
+
+def load_config(path, defaults):
+    """設定ファイル（TOML）を読み、defaults と重ねて返す。知らないセクション・キーは止める。"""
+    with open(path, "rb") as f:
+        raw = tomllib.load(f)
+    unknown = set(raw) - set(defaults)
+    if unknown:
+        raise ValueError(f"未知のセクション: {sorted(unknown)}")
+    cfg = {}
+    for sec, sec_defaults in defaults.items():
+        extra = set(raw.get(sec, {})) - set(sec_defaults)
+        if extra:
+            raise ValueError(f"[{sec}] に未知のキー: {sorted(extra)}")
+        cfg[sec] = {**sec_defaults, **raw.get(sec, {})}
+    return cfg
+
+
+def check_num(section, key, minimum, label=None):
+    """section[key] が minimum 以上の数でなければ止める。label はメッセージに出す名前（省略時は key）。"""
+    v = section[key]
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum:
+        raise ValueError(f"{key if label is None else label} は {minimum} 以上の数: {v!r}")
+
+
+PLACEHOLDER_KEYS = [("data", "train_paths"), ("data", "train_glob"), ("data", "val_path"),
+                    ("data", "cache_dir"), ("output", "out_dir")]
+
+
+def check_placeholders(cfg, keys=None):
+    """パスに "<…>" の目印が残っていたら、ひな形のまま使おうとしているので止める（何も書かない）。
+    keys を省略したら PLACEHOLDER_KEYS（NNUE の学習器の従来の検査）。"""
+    found = []
+    for sec, key in (PLACEHOLDER_KEYS if keys is None else keys):
+        v = cfg[sec][key]
+        for s in (v if isinstance(v, list) else [v]):
+            if isinstance(s, str) and "<" in s and ">" in s:
+                found.append(f"{sec}.{key} = {s}")
+    if found:
+        raise ValueError("設定のひな形のまま（<…> の目印が残っている）です。自分の環境に合わせて書き換えてから使ってください: "
+                         + "; ".join(found))
+
+
+def eval_scale_setting(v):
+    """設定の eval_scale を解釈する。"auto" なら None、数値なら float。"""
+    if v == "auto":
+        return None
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+        return float(v)
+    raise ValueError(f'eval_scale は "auto" か正の数: {v!r}')
+
+
+def epoch_perm(n, seed, epoch):
+    """周回ごとのファイルの並べ方（0〜n−1 の順列）。seed + 周回番号 で決まる。"""
+    perm = list(range(n))
+    random.Random(seed + epoch).shuffle(perm)
+    return perm
+
+
+# ---------- 部品 ----------
+
+def sample_scale_positions(paths, limit, seed, out_path):
+    """勝敗の確認と eval_scale の推定に使う局面を取り出す（§S4）。
+
+    全ファイルから、ファイルの大きさに比例した数の「ランダムな位置の連続ブロック」を取る。
+    局面数が limit 以下なら全部使う（ファイルをそのまま渡す）。
+    返り値：(使うファイルのリスト, 局面数)。抜き出したときは out_path に書く。
+    """
+    sizes = [os.path.getsize(p) // PSV_BYTES for p in paths]
+    total = sum(sizes)
+    if total <= limit:
+        return list(paths), total
+    rng = np.random.default_rng(seed)
+    count = 0
+    with open(out_path, "wb") as out:
+        for p, n in zip(paths, sizes):
+            quota = limit * n // total
+            if quota == 0:
+                continue
+            nb = -(-quota // SCALE_BLOCK)  # ブロック数（切り上げ）
+            lens = [quota // nb] * nb
+            lens[-1] += quota - sum(lens)
+            with open(p, "rb") as f:
+                for ln in lens:
+                    start = int(rng.integers(0, n - ln + 1))
+                    f.seek(start * PSV_BYTES)
+                    out.write(f.read(ln * PSV_BYTES))
+                    count += ln
+    return [out_path], count
+
+
+def pick_device(name):
+    if name == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(name)
+
+
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+
+
+def rng_state():
+    st = {"torch": torch.get_rng_state(), "python": random.getstate(), "numpy": np.random.get_state()}
+    if torch.cuda.is_available():
+        st["cuda"] = torch.cuda.get_rng_state_all()
+    return st
+
+
+def restore_rng(st):
+    torch.set_rng_state(st["torch"])
+    random.setstate(st["python"])
+    np.random.set_state(st["numpy"])
+    if "cuda" in st and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(st["cuda"])
+
+
+def lr_factor(step, warmup_steps, total_steps, min_lr_ratio):
+    """ウォームアップ＋コサイン減衰の倍率。step は 0 始まりの更新回数。"""
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    p = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * p))
+
+
+def fmt_sec(s):
+    """残り秒数を「1時間02分」「2分05秒」の形にする。不明なら「--」。"""
+    if s is None:
+        return "--"
+    h, rem = divmod(int(s), 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}時間{m:02d}分" if h else f"{m}分{sec:02d}秒"
+
+
+class Status:
+    """out_dir/status.json に、今の段階と進み具合を書く（一時ファイル→改名）。監視ツールが読む。"""
+
+    def __init__(self, out_dir):
+        self.path = os.path.join(out_dir, "status.json")
+        self.phase = None
+        self.history = []
+        self.step, self.max_steps, self.eta_sec = 0, 0, None
+
+    def enter(self, name, log=None):
+        self.phase = name
+        self.history.append(name)
+        if log is not None:
+            log.write({"type": "phase", "name": name})
+        self.write()
+
+    def progress(self, step, max_steps, eta_sec):
+        self.step, self.max_steps, self.eta_sec = step, max_steps, eta_sec
+        self.write()
+
+    def write(self):
+        data = {"phase": self.phase, "history": self.history, "step": self.step, "max_steps": self.max_steps,
+                "progress": self.step / self.max_steps if self.max_steps else 0.0,
+                "eta_sec": self.eta_sec, "updated": time.time()}
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+
+class JsonlLog:
+    def __init__(self, path):
+        self.f = open(path, "a", encoding="utf-8")
+
+    def write(self, rec):
+        self.f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self.f.flush()
+
+    def close(self):
+        self.f.close()
+
+
+# ---------- main の枠 ----------
+
+def make_parser(prog, force_unlock_help):
+    """学習器の共通の引数（--config・--resume・--force-unlock）の解釈器を作る。"""
+    p = argparse.ArgumentParser(prog=prog)
+    p.add_argument("--config", required=True, help="設定ファイル（TOML）")
+    p.add_argument("--resume", action="store_true", help="checkpoint.pt から続ける")
+    p.add_argument("--force-unlock", action="store_true", help=force_unlock_help)
+    return p
+
+
+def _on_term(signum, frame):
+    raise SystemExit(128 + signum)  # 後始末（ロックの解放）を通すため、例外として抜ける
+
+
+class MainContext:
+    """run_guarded の本体が、作った Status とロックを入れる場所。"""
+
+    def __init__(self):
+        self.status = None
+        self.lock = None
+
+
+def run_guarded(body):
+    """学習器 main の共通の枠。本体は body(ctx) に書く。
+
+    - SIGTERM を SystemExit に変え、後始末（ロックの解放）を通す。
+    - 設定やデータの問題（ValueError・RuntimeError・FileExistsError）は、内容を表示して 1 で終わる。
+      段階に入っていたら status.json を error にする。
+    - 最後に、ctx.lock があれば解放する。
+    - body の返り値が None でなければ、それをそのまま返す（DL の学習器への振り分け用）。
+    """
+    signal.signal(signal.SIGTERM, _on_term)
+    ctx = MainContext()
+    try:
+        result = body(ctx)
+    except (ValueError, RuntimeError, FileExistsError) as e:
+        # 設定やデータの問題は、学習を始める前に分かるものだけ。エラーの内容を表示して 1 で終わる。
+        if ctx.status is not None and ctx.status.history:  # 段階に入っていたら status.json を error にする
+            ctx.status.enter("error")
+        print(f"エラー: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if ctx.lock is not None:
+            ctx.lock.release()
+    return 0 if result is None else result
