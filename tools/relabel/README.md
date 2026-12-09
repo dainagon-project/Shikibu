@@ -30,6 +30,7 @@ venv を作って依存を入れる（torch は使う環境に合わせて CPU /
 python3 -m venv .venv
 .venv/bin/pip install numpy cshogi
 .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+# ONNX を使う場合のみ: .venv/bin/pip install onnxruntime
 ```
 
 検証時のバージョン: torch 2.15.0+cpu / numpy 1.26.4 / Python 3.12.3。
@@ -46,7 +47,10 @@ python relabel.py \
 ```
 
 - `--model`: ChunagonNetV3 の state_dict（または `state_dict` / `model` /
-  `model_state_dict` キーを含む dict）。**省略するとランダム初期化で動く（検証専用）**。
+  `model_state_dict` キーを含む dict）。Dainagon の `exportonnx.py` で書き出した
+  `.onnx` も指定でき、その場合は onnxruntime で推論する（入出力形式は
+  input [B, 55, 9, 9] / policy / value、value は sigmoid 済みの勝率）。
+  **省略するとランダム初期化で動く（検証専用）**。
 - `--scale`: 勝率→評価値変換の係数。`score_cp = logit(勝率) × scale`。
   既定 600 は Dainagon 学習時 (`train.py`) の定数と一致。ネットワークを
   変えたら合わせて変えること。
@@ -90,6 +94,7 @@ python relabel.py \
 |---|---|
 | ランダム初期化（`--model` 省略） | (a)–(d) 全て OK。評価値 720/720 変化、指し手 694/720 変化 |
 | ダミーチェックポイント読込（`--model dummy_ckpt.pt`） | (a)–(d) 全て OK。評価値 720/720 変化、指し手 697/720 変化 |
+| ONNX 読込（同一重みを exportonnx.py 形式で書き出した `--model dummy.onnx`） | (a)–(d) 全て OK。.pt 経路の出力と**バイト単位で完全一致** |
 | 再開（2回目実行） | 処理済み 2 ファイルを正しくスキップ |
 
 指し手が「変化しなかった」残り数 % は、元のダミー手（ランダム）と

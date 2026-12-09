@@ -121,7 +121,32 @@ def rotate_move(move_usi):
 # ---------------------------------------------------------------------------
 # モデル読み込み
 # ---------------------------------------------------------------------------
+class OnnxModel:
+    """onnxruntime の薄いラッパ。torch のモデルと同じ (policy, value) を返す。
+
+    Dainagon の train/exportonnx.py の出力形式を想定する:
+    入力 'input' [B, 55, 9, 9]、出力 'policy' (2187 logits) と
+    'value' (sigmoid 済みの勝率。eval モードで書き出されるため)。
+    """
+
+    def __init__(self, model_path, device):
+        import onnxruntime as ort  # ONNX を使うときだけ必要
+
+        providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
+                     if str(device).startswith("cuda") else ["CPUExecutionProvider"])
+        self.session = ort.InferenceSession(model_path, providers=providers)
+        self.input_name = self.session.get_inputs()[0].name
+        print(f"[model] ONNX loaded: {model_path} (providers: {self.session.get_providers()})")
+
+    def __call__(self, x):
+        x_np = x.detach().float().cpu().numpy()
+        policy, value = self.session.run(["policy", "value"], {self.input_name: x_np})
+        return torch.from_numpy(policy), torch.from_numpy(value)
+
+
 def load_model(model_path, dainagon_dir, device, seed):
+    if model_path and model_path.endswith(".onnx"):
+        return OnnxModel(model_path, device)
     sys.path.insert(0, os.path.join(dainagon_dir, "train"))
     from network.network_chunagon_v28 import ChunagonNetV3  # noqa: E402
 
@@ -319,7 +344,7 @@ def main():
     ap = argparse.ArgumentParser(description="Dainagon hcpe 付け替えツール")
     ap.add_argument("--input", required=True, help="hcpeファイル or *.hcpe を含むディレクトリ")
     ap.add_argument("--output", required=True, help="出力ディレクトリ")
-    ap.add_argument("--model", default=None, help="チェックポイント (.pt) のパス。省略時はランダム初期化（検証専用）")
+    ap.add_argument("--model", default=None, help="チェックポイント (.pt の state_dict、または exportonnx.py で書き出した .onnx) のパス。省略時はランダム初期化（検証専用）")
     ap.add_argument("--scale", type=float, default=600.0, help="勝率→評価値変換の Scale (既定 600)")
     ap.add_argument("--batch", type=int, default=256, help="推論バッチサイズ")
     ap.add_argument("--device", default="cpu", help="cpu / cuda")
