@@ -7,14 +7,11 @@
   順番は checkpoint.pt の file_perm に保存する（無ければ M3 と同じ並び順）。
 - ログは <out_dir>/log.jsonl（1行1 JSON）。
 """
-import argparse
 import glob
 import hashlib
 import json
-import math
 import os
 import random
-import signal
 import sys
 import tempfile
 import time
@@ -28,13 +25,17 @@ import shikibu_feat
 from shikibu import ft_triton, networks
 from shikibu.lock import TrainLock
 from shikibu.optim import CombinedOptimizer, LazyAdamRows, is_lazy_state
+# 共通部品（train_common）。このモジュールの名前空間にも残る（従来の参照先を変えないため）
+from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
+                                  check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
+                                  lr_factor, make_parser, pick_device, restore_rng, rng_state,
+                                  run_guarded, sample_scale_positions, seed_everything)
+from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 LIMIT = 127.0 / 64.0  # §F3.3 の Linear の重みの範囲
-PSV_BYTES = 40
-SCALE_BLOCK = 10_000  # eval_scale の推定に使う局面を取り出す連続ブロックの長さ（局面数）
 BATCH_KEYS = ("stm_indices", "stm_offsets", "nstm_indices", "nstm_offsets", "score", "result", "kings")
 
 DEFAULTS = {
@@ -88,42 +89,11 @@ DEFAULTS = {
 # ---------- 設定 ----------
 
 def load_config(path):
-    with open(path, "rb") as f:
-        raw = tomllib.load(f)
-    unknown = set(raw) - set(DEFAULTS)
-    if unknown:
-        raise ValueError(f"未知のセクション: {sorted(unknown)}")
-    cfg = {}
-    for sec, defaults in DEFAULTS.items():
-        extra = set(raw.get(sec, {})) - set(defaults)
-        if extra:
-            raise ValueError(f"[{sec}] に未知のキー: {sorted(extra)}")
-        cfg[sec] = {**defaults, **raw.get(sec, {})}
-    return cfg
-
-
-PLACEHOLDER_KEYS = [("data", "train_paths"), ("data", "train_glob"), ("data", "val_path"),
-                    ("data", "cache_dir"), ("output", "out_dir")]
-
-
-def check_placeholders(cfg, keys=None):
-    """パスに "<…>" の目印が残っていたら、ひな形のまま使おうとしているので止める（何も書かない）。
-    keys を省略したら PLACEHOLDER_KEYS（NNUE の学習器の従来の検査）。"""
-    found = []
-    for sec, key in (PLACEHOLDER_KEYS if keys is None else keys):
-        v = cfg[sec][key]
-        for s in (v if isinstance(v, list) else [v]):
-            if isinstance(s, str) and "<" in s and ">" in s:
-                found.append(f"{sec}.{key} = {s}")
-    if found:
-        raise ValueError("設定のひな形のまま（<…> の目印が残っている）です。自分の環境に合わせて書き換えてから使ってください: "
-                         + "; ".join(found))
+    return _load_config(path, DEFAULTS)
 
 
 def _check_min(section, key, minimum):
-    v = section[key]
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum:
-        raise ValueError(f"train.{key} は {minimum} 以上の数: {v!r}")
+    check_num(section, key, minimum, label=f"train.{key}")
 
 
 def validate(cfg):
@@ -183,22 +153,6 @@ def network_name(m):
     return p["canonical"]
 
 
-def eval_scale_setting(v):
-    """設定の eval_scale を解釈する。"auto" なら None、数値なら float。"""
-    if v == "auto":
-        return None
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-        return float(v)
-    raise ValueError(f'eval_scale は "auto" か正の数: {v!r}')
-
-
-def epoch_perm(n, seed, epoch):
-    """周回ごとのファイルの並べ方（0〜n−1 の順列）。seed + 周回番号 で決まる。"""
-    perm = list(range(n))
-    random.Random(seed + epoch).shuffle(perm)
-    return perm
-
-
 def train_paths(d):
     if d["train_glob"]:
         paths = sorted(glob.glob(d["train_glob"]))
@@ -214,36 +168,6 @@ def train_paths(d):
 
 
 # ---------- 部品 ----------
-
-def sample_scale_positions(paths, limit, seed, out_path):
-    """勝敗の確認と eval_scale の推定に使う局面を取り出す（§S4）。
-
-    全ファイルから、ファイルの大きさに比例した数の「ランダムな位置の連続ブロック」を取る。
-    局面数が limit 以下なら全部使う（ファイルをそのまま渡す）。
-    返り値：(使うファイルのリスト, 局面数)。抜き出したときは out_path に書く。
-    """
-    sizes = [os.path.getsize(p) // PSV_BYTES for p in paths]
-    total = sum(sizes)
-    if total <= limit:
-        return list(paths), total
-    rng = np.random.default_rng(seed)
-    count = 0
-    with open(out_path, "wb") as out:
-        for p, n in zip(paths, sizes):
-            quota = limit * n // total
-            if quota == 0:
-                continue
-            nb = -(-quota // SCALE_BLOCK)  # ブロック数（切り上げ）
-            lens = [quota // nb] * nb
-            lens[-1] += quota - sum(lens)
-            with open(p, "rb") as f:
-                for ln in lens:
-                    start = int(rng.integers(0, n - ln + 1))
-                    f.seek(start * PSV_BYTES)
-                    out.write(f.read(ln * PSV_BYTES))
-                    count += ln
-    return [out_path], count
-
 
 def probe_positions(paths, per_file, out_path, max_files=0, seed=0):
     """抜き取り（data.check_mode = "probe"，M9）：各ファイルの先頭・中央・末尾から per_file/3 件ずつ読む。
@@ -328,36 +252,9 @@ def write_check_cache(path, key, entry):
         return False
 
 
-def pick_device(name):
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(name)
-
-
 def configure_runtime(t):
     torch.set_num_threads(int(t["torch_threads"]))
     torch.use_deterministic_algorithms(bool(t["deterministic"]), warn_only=True)
-
-
-def seed_everything(seed):
-    random.seed(seed)
-    np.random.seed(seed % (2**32))
-    torch.manual_seed(seed)
-
-
-def rng_state():
-    st = {"torch": torch.get_rng_state(), "python": random.getstate(), "numpy": np.random.get_state()}
-    if torch.cuda.is_available():
-        st["cuda"] = torch.cuda.get_rng_state_all()
-    return st
-
-
-def restore_rng(st):
-    torch.set_rng_state(st["torch"])
-    random.setstate(st["python"])
-    np.random.set_state(st["numpy"])
-    if "cuda" in st and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(st["cuda"])
 
 
 @torch.no_grad()
@@ -398,14 +295,6 @@ def build_optimizer(model, lr, weight_decay, fused=False, ft_optimizer="adamw"):
 def autocast_bf16(device, fast):
     """fast のとき、CUDA で bf16 の自動混合精度を使う文脈（M9）。CPU では何もしない。"""
     return torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(fast) and device.type == "cuda")
-
-
-def lr_factor(step, warmup_steps, total_steps, min_lr_ratio):
-    """ウォームアップ＋コサイン減衰の倍率。step は 0 始まりの更新回数。"""
-    if step < warmup_steps:
-        return (step + 1) / warmup_steps
-    p = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
-    return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * p))
 
 
 def to_device(batch, device):
@@ -488,57 +377,6 @@ def evaluate(model, val, eval_scale, lam, device=None, fast=False):
     mse = ((torch.sigmoid(z) - target) ** 2).mean()
     model.train()
     return float(loss.item()), float(mse.item())
-
-
-def fmt_sec(s):
-    """残り秒数を「1時間02分」「2分05秒」の形にする。不明なら「--」。"""
-    if s is None:
-        return "--"
-    h, rem = divmod(int(s), 3600)
-    m, sec = divmod(rem, 60)
-    return f"{h}時間{m:02d}分" if h else f"{m}分{sec:02d}秒"
-
-
-class Status:
-    """out_dir/status.json に、今の段階と進み具合を書く（一時ファイル→改名）。監視ツールが読む。"""
-
-    def __init__(self, out_dir):
-        self.path = os.path.join(out_dir, "status.json")
-        self.phase = None
-        self.history = []
-        self.step, self.max_steps, self.eta_sec = 0, 0, None
-
-    def enter(self, name, log=None):
-        self.phase = name
-        self.history.append(name)
-        if log is not None:
-            log.write({"type": "phase", "name": name})
-        self.write()
-
-    def progress(self, step, max_steps, eta_sec):
-        self.step, self.max_steps, self.eta_sec = step, max_steps, eta_sec
-        self.write()
-
-    def write(self):
-        data = {"phase": self.phase, "history": self.history, "step": self.step, "max_steps": self.max_steps,
-                "progress": self.step / self.max_steps if self.max_steps else 0.0,
-                "eta_sec": self.eta_sec, "updated": time.time()}
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, self.path)
-
-
-class JsonlLog:
-    def __init__(self, path):
-        self.f = open(path, "a", encoding="utf-8")
-
-    def write(self, rec):
-        self.f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        self.f.flush()
-
-    def close(self):
-        self.f.close()
 
 
 # ---------- 学習 ----------
@@ -901,16 +739,8 @@ class Trainer:
 
 
 def parse_args(argv):
-    p = argparse.ArgumentParser(prog="python -m shikibu.train")
-    p.add_argument("--config", required=True, help="設定ファイル（TOML）")
-    p.add_argument("--resume", action="store_true", help="checkpoint.pt から続ける")
-    p.add_argument("--force-unlock", action="store_true",
-                   help="実行中かもしれないロック（train.lock）も引き継ぐ。切断直後などに使う")
-    return p.parse_args(argv)
-
-
-def _on_term(signum, frame):
-    raise SystemExit(128 + signum)  # 後始末（ロックの解放）を通すため、例外として抜ける
+    return make_parser("python -m shikibu.train",
+                       "実行中かもしれないロック（train.lock）も引き継ぐ。切断直後などに使う").parse_args(argv)
 
 
 def _is_dl_config(path):
@@ -928,9 +758,8 @@ def _is_dl_config(path):
 def main(argv=None):
     raw_argv = sys.argv[1:] if argv is None else argv
     args = parse_args(raw_argv)
-    status, lock = None, None
-    signal.signal(signal.SIGTERM, _on_term)
-    try:
+
+    def body(ctx):
         if _is_dl_config(args.config):
             # DL の設定（model.network が dl_…）は、同じ引数のまま DL の学習器へ渡す（M11.0.2）。
             # 読み込みの前に分岐するので、NNUE の設定の処理はこれまでのまま。
@@ -940,19 +769,11 @@ def main(argv=None):
         check_placeholders(cfg)
         validate(cfg)
         out_dir = cfg["output"]["out_dir"]
-        lock = TrainLock.acquire(out_dir, force=args.force_unlock)  # 何かを書く前に、二重起動を確かめる
-        status = Status(out_dir)
-        Trainer(cfg, args.resume, status).run()
-    except (ValueError, RuntimeError, FileExistsError) as e:
-        # 設定やデータの問題は、学習を始める前に分かるものだけ。エラーの内容を表示して 1 で終わる。
-        if status is not None and status.history:  # 段階に入っていたら status.json を error にする
-            status.enter("error")
-        print(f"エラー: {e}", file=sys.stderr)
-        return 1
-    finally:
-        if lock is not None:
-            lock.release()
-    return 0
+        ctx.lock = TrainLock.acquire(out_dir, force=args.force_unlock)  # 何かを書く前に、二重起動を確かめる
+        ctx.status = Status(out_dir)
+        Trainer(cfg, args.resume, ctx.status).run()
+
+    return run_guarded(body)
 
 
 if __name__ == "__main__":
