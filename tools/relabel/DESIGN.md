@@ -73,7 +73,7 @@
 
 ### 評価値の変換: 勝率 → logit → ×Scale → 評価値
 
-学習時の対応（`train.py`）: `target_logit = score_cp / 600.0`（水匠定数600）、
+学習時の対応（`train.py`）: `target_logit = score_cp / 600.0`（スケール定数 600）、
 評価時は `t_v_prob = sigmoid(score_cp / 600.0)`。よって逆変換は:
 
 ```
