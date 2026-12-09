@@ -139,11 +139,31 @@ class OnnxModel:
         self.input_name = inp.name
         # FP16 で書き出されたモデル (exportonnx.py --fp16) は入力も FP16 を要求する
         self.input_dtype = np.float16 if inp.type == "tensor(float16)" else np.float32
+        # バッチ数が固定のモデル (static64 など) は、その数でしか推論できない
+        self.fixed_batch = inp.shape[0] if isinstance(inp.shape[0], int) else None
         print(f"[model] ONNX loaded: {model_path} (providers: {self.session.get_providers()})")
+
+    def _run(self, x_np):
+        return self.session.run(["policy", "value"], {self.input_name: x_np})
 
     def __call__(self, x):
         x_np = x.detach().float().cpu().numpy().astype(self.input_dtype, copy=False)
-        policy, value = self.session.run(["policy", "value"], {self.input_name: x_np})
+        if self.fixed_batch and x_np.shape[0] != self.fixed_batch:
+            # 固定バッチに満たない分はゼロ埋めして推論し、余分な出力は捨てる
+            ps, vs = [], []
+            for s in range(0, x_np.shape[0], self.fixed_batch):
+                chunk = x_np[s:s + self.fixed_batch]
+                if chunk.shape[0] < self.fixed_batch:
+                    pad = np.zeros((self.fixed_batch - chunk.shape[0],) + chunk.shape[1:],
+                                   dtype=chunk.dtype)
+                    chunk = np.concatenate([chunk, pad], axis=0)
+                p, v = self._run(chunk)
+                ps.append(p)
+                vs.append(v)
+            policy = np.concatenate(ps, axis=0)[:x_np.shape[0]]
+            value = np.concatenate(vs, axis=0)[:x_np.shape[0]]
+        else:
+            policy, value = self._run(x_np)
         return (torch.from_numpy(np.asarray(policy, dtype=np.float32)),
                 torch.from_numpy(np.asarray(value, dtype=np.float32)))
 
