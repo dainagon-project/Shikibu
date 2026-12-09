@@ -10,16 +10,13 @@
     loss = CE(p, move; label_smoothing) + value_loss_scale × (λ × CE(value_logits, hl_gauss(勝率)) + (1 − λ) × BCE(result_logit, result))
 - 出力（out_dir）：checkpoint.pt・log.jsonl・status.json・train.lock。log の各行は "type" と "kind" に同じ値を持つ。
 """
-import argparse
 import glob
 import os
 import random
-import signal
 import sys
 import tempfile
 import threading
 import time
-import tomllib
 
 import numpy as np
 import torch
@@ -28,11 +25,13 @@ import torch.nn.functional as F
 import shikibu_feat
 from shikibu import dl_features, dl_networks
 from shikibu.lock import TrainLock
-from shikibu.train import (Status, JsonlLog, epoch_perm, eval_scale_setting, lr_factor, sample_scale_positions,
-                           pick_device, seed_everything, rng_state, restore_rng, fmt_sec,
-                           check_placeholders, PLACEHOLDER_KEYS, _on_term)
+# 共通部品（train_common）。このモジュールの名前空間にも残る（従来の参照先を変えないため）
+from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
+                                  check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
+                                  lr_factor, make_parser, pick_device, restore_rng, rng_state,
+                                  run_guarded, sample_scale_positions, seed_everything)
+from shikibu.train_common import load_config as _load_config
 
-PSV_BYTES = 40
 KEYS = ("board", "hands", "check", "move", "score", "result")          # 検証と、組の混ぜ方によらない部分
 BATCH_KEYS = KEYS + ("sid", "pol", "val", "res", "scale")              # 学習のバッチ（組の情報を足す）
 VAL_BATCH = 4096  # 検証の展開をまとめる大きさ（メモリを抑える）
@@ -88,24 +87,11 @@ DEFAULTS = {
 # ---------- 設定 ----------
 
 def load_config(path):
-    with open(path, "rb") as f:
-        raw = tomllib.load(f)
-    unknown = set(raw) - set(DEFAULTS)
-    if unknown:
-        raise ValueError(f"未知のセクション: {sorted(unknown)}")
-    cfg = {}
-    for sec, defaults in DEFAULTS.items():
-        extra = set(raw.get(sec, {})) - set(defaults)
-        if extra:
-            raise ValueError(f"[{sec}] に未知のキー: {sorted(extra)}")
-        cfg[sec] = {**defaults, **raw.get(sec, {})}
-    return cfg
+    return _load_config(path, DEFAULTS)
 
 
 def _check_num(section, key, minimum):
-    v = section[key]
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum:
-        raise ValueError(f"{key} は {minimum} 以上の数: {v!r}")
+    check_num(section, key, minimum)
 
 
 def validate_sources(sources):
@@ -858,18 +844,14 @@ class DLTrainer:
 
 
 def parse_args(argv):
-    p = argparse.ArgumentParser(prog="python -m shikibu.train_dl")
-    p.add_argument("--config", required=True, help="設定ファイル（TOML）")
-    p.add_argument("--resume", action="store_true", help="checkpoint.pt から続ける")
-    p.add_argument("--force-unlock", action="store_true", help="実行中かもしれないロック（train.lock）も引き継ぐ")
-    return p.parse_args(argv)
+    return make_parser("python -m shikibu.train_dl",
+                       "実行中かもしれないロック（train.lock）も引き継ぐ").parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    status, lock = None, None
-    signal.signal(signal.SIGTERM, _on_term)
-    try:
+
+    def body(ctx):
         cfg = load_config(args.config)
         check_placeholders(cfg, DL_PLACEHOLDER_KEYS)
         for src in cfg["data"]["sources"]:  # 組の glob に残った目印も止める（M11.1）
@@ -877,18 +859,11 @@ def main(argv=None):
         validate(cfg)
         out_dir = cfg["output"]["out_dir"]
         os.makedirs(out_dir, exist_ok=True)
-        lock = TrainLock.acquire(out_dir, force=args.force_unlock)
-        status = Status(out_dir)
-        DLTrainer(cfg, args.resume, status).run()
-    except (ValueError, RuntimeError, FileExistsError) as e:
-        if status is not None and status.history:
-            status.enter("error")
-        print(f"エラー: {e}", file=sys.stderr)
-        return 1
-    finally:
-        if lock is not None:
-            lock.release()
-    return 0
+        ctx.lock = TrainLock.acquire(out_dir, force=args.force_unlock)
+        ctx.status = Status(out_dir)
+        DLTrainer(cfg, args.resume, ctx.status).run()
+
+    return run_guarded(body)
 
 
 if __name__ == "__main__":
