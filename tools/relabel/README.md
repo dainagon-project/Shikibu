@@ -50,6 +50,7 @@ python relabel.py \
   `model_state_dict` キーを含む dict）。Dainagon の `exportonnx.py` で書き出した
   `.onnx` も指定でき、その場合は onnxruntime で推論する（入出力形式は
   input [B, 55, 9, 9] / policy / value、value は sigmoid 済みの勝率）。
+  `--fp16` で書き出したモデル（入力が float16）にも対応する。
   **省略するとランダム初期化で動く（検証専用）**。
 - `--scale`: 勝率→評価値変換の係数。`score_cp = logit(勝率) × scale`。
   既定 600 は Dainagon 学習時 (`train.py`) の定数と一致。ネットワークを
@@ -95,6 +96,7 @@ python relabel.py \
 | ランダム初期化（`--model` 省略） | (a)–(d) 全て OK。評価値 720/720 変化、指し手 694/720 変化 |
 | ダミーチェックポイント読込（`--model dummy_ckpt.pt`） | (a)–(d) 全て OK。評価値 720/720 変化、指し手 697/720 変化 |
 | ONNX 読込（同一重みを exportonnx.py 形式で書き出した `--model dummy.onnx`） | (a)–(d) 全て OK。.pt 経路の出力と**バイト単位で完全一致** |
+| FP16 ONNX 読込（同一重みを `--fp16` 形式で書き出し） | (a)–(d) 全て OK。FP32 経路との差は評価値 |差| 平均 0.3 cp・最大 1 cp、指し手の相違 1/720 件（ダミー重みでの参考値） |
 | 再開（2回目実行） | 処理済み 2 ファイルを正しくスキップ |
 
 指し手が「変化しなかった」残り数 % は、元のダミー手（ランダム）と

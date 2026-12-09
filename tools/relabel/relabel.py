@@ -135,13 +135,17 @@ class OnnxModel:
         providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
                      if str(device).startswith("cuda") else ["CPUExecutionProvider"])
         self.session = ort.InferenceSession(model_path, providers=providers)
-        self.input_name = self.session.get_inputs()[0].name
+        inp = self.session.get_inputs()[0]
+        self.input_name = inp.name
+        # FP16 で書き出されたモデル (exportonnx.py --fp16) は入力も FP16 を要求する
+        self.input_dtype = np.float16 if inp.type == "tensor(float16)" else np.float32
         print(f"[model] ONNX loaded: {model_path} (providers: {self.session.get_providers()})")
 
     def __call__(self, x):
-        x_np = x.detach().float().cpu().numpy()
+        x_np = x.detach().float().cpu().numpy().astype(self.input_dtype, copy=False)
         policy, value = self.session.run(["policy", "value"], {self.input_name: x_np})
-        return torch.from_numpy(policy), torch.from_numpy(value)
+        return (torch.from_numpy(np.asarray(policy, dtype=np.float32)),
+                torch.from_numpy(np.asarray(value, dtype=np.float32)))
 
 
 def load_model(model_path, dainagon_dir, device, seed):
