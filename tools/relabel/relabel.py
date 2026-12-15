@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-relabel.py - Dainagon 教師データ付け替えツール (v2)
+relabel.py - Dainagon 教師データ付け替えツール (v3)
 
 教師データ (PSV / hcpe) の各局面について Dainagon (ChunagonNetV3) に推論させ、
 評価値 (score) と指し手 を Dainagon の出力で付け替えた新しいファイルを書き出す。
@@ -31,6 +31,15 @@ v2 の変更点 (PR #21 レビュー対応):
 - 品質ログ: 一定件数ごとに、元の評価値との相関と、評価値の符号と勝敗の
   一致率を [quality] 行で出す。
 
+v3 の変更点 (PR #21 レビュー細部4点):
+- --amp: .pt 推論を torch.autocast("cuda", dtype=torch.float16) で包む
+  (GPU のときだけ有効。既定・CPU・ONNX では従来どおり)。
+- 完了印 <出力>.done.json: 完了時に設定フィンガープリントを書き、
+  同じ設定での再実行はスキップ、設定が違えば警告して止める (--force で再処理)。
+  完了印が無い既存出力は v2 の従来挙動 (進捗サイドカー／サイズ一致スキップ)。
+- --network-module: .pt 読み込み時のネットワーク定義モジュールを指定できる
+  (既定 network.network_chunagon_v28)。
+
 使い方:
     python relabel.py --input <psv/hcpeファイル or ディレクトリ> \
                       --output <出力ディレクトリ> \
@@ -53,6 +62,8 @@ v2 の変更点 (PR #21 レビュー対応):
 """
 
 import argparse
+import contextlib
+import importlib
 import glob
 import json
 import math
@@ -84,6 +95,8 @@ LOGIT_CLAMP = 50.0  # 学習側 (train.py) のクランプに合わせる
 
 # 形式ごとのレコード長。psv: docs/FORMATS.md §1、hcpe: §9。
 RECORD_SIZES = {"psv": 40, "hcpe": 38}
+
+DEFAULT_NETWORK_MODULE = "network.network_chunagon_v28"
 
 _TBL_NUM = str.maketrans("123456789", "987654321")
 _TBL_ALP = str.maketrans("abcdefghi", "ihgfedcba")
@@ -208,15 +221,36 @@ class OnnxModel:
                 torch.from_numpy(np.asarray(value, dtype=np.float32)))
 
 
-def load_model(model_path, dainagon_dir, device, seed):
+def _import_network_class(dainagon_dir, network_module):
+    """--network-module で指定されたモジュールから ChunagonNetV3 を import する。
+
+    モジュールが無い／クラスが無い場合は、指定値と探索元を示して ValueError で止める。
+    """
+    train_dir = os.path.join(dainagon_dir, "train")
+    if train_dir not in sys.path:
+        sys.path.insert(0, train_dir)
+    try:
+        mod = importlib.import_module(network_module)
+    except ImportError as e:
+        raise ValueError(
+            f"--network-module {network_module!r} を import できません "
+            f"({train_dir} 配下を探しました): {e}") from e
+    cls = getattr(mod, "ChunagonNetV3", None)
+    if cls is None:
+        raise ValueError(
+            f"--network-module {network_module!r} に ChunagonNetV3 がありません")
+    return cls
+
+
+def load_model(model_path, dainagon_dir, device, seed,
+               network_module=DEFAULT_NETWORK_MODULE):
     if model_path and model_path.endswith(".onnx"):
         return OnnxModel(model_path, device)
     # .pt (と省略時のランダム初期化) はネットワーク定義が要る
     if not dainagon_dir:
         raise ValueError("--dainagon-dir が必要です (.pt の読み込みには Dainagon の"
                          "ネットワーク定義を使うため。ONNX なら不要)")
-    sys.path.insert(0, os.path.join(dainagon_dir, "train"))
-    from network.network_chunagon_v28 import ChunagonNetV3  # noqa: E402
+    ChunagonNetV3 = _import_network_class(dainagon_dir, network_module)
 
     model = ChunagonNetV3()
     if model_path:
@@ -454,7 +488,7 @@ def _legal_actions(cb, rec, fmt):
     return codes, idxs
 
 
-def process_subbatch(records, fmt, model, device, scale, keep_move, cb):
+def process_subbatch(records, fmt, model, device, scale, keep_move, cb, amp=False):
     """レコードのリストを付け替える。
 
     戻り値は (出力バイト列, QualityStats, コピーした (付け替えなかった) 件数)。
@@ -520,7 +554,13 @@ def process_subbatch(records, fmt, model, device, scale, keep_move, cb):
         if str(device) != "cpu":
             bt, ht, ct = bt.to(device), ht.to(device), ct.to(device)
         x = _expand_features(bt, ht, ct)
-        with torch.no_grad():
+        # --amp は .pt (torch モデル) を GPU で回すときだけ効く。
+        # CPU / ONNX / --amp 無しでは従来と全く同じ経路 (バイト一致を保つ)。
+        use_amp = amp and str(device).startswith("cuda") \
+            and not isinstance(model, OnnxModel)
+        amp_ctx = (torch.autocast("cuda", dtype=torch.float16)
+                   if use_amp else contextlib.nullcontext())
+        with torch.no_grad(), amp_ctx:
             policy_logits, value_prob = model(x)
         policy_logits = policy_logits.float().cpu().numpy()
         value_prob = value_prob.float().cpu().numpy().reshape(-1)
@@ -586,10 +626,85 @@ def _config_fingerprint(model_path, scale, keep_move):
 
 
 # ---------------------------------------------------------------------------
+# 完了印 (<出力>.done.json)
+#
+# 処理が完了した出力ごとに、設定フィンガープリントを書く:
+#   {"version": 1, "model": 絶対パス, "scale": 値,
+#    "scale_mode": "fixed" | "estimate", "keep_move": bool,
+#    "format": "psv" | "hcpe", "total": 総件数,
+#    "amp": bool, "network_module": モジュール名}
+# (amp / network_module も出力の数値を変えうるので含める。)
+# 再実行時: 完了印があり設定が一致すればスキップ、設定が違えば警告して止め
+# --force を促す (黙って上書きも黙ってスキップもしない)。
+# 完了印が無い既存出力は v2 の従来挙動 (進捗サイドカー／サイズ一致スキップ)。
+# ---------------------------------------------------------------------------
+def _done_path(out_path):
+    return out_path + ".done.json"
+
+
+def _load_done(out_path):
+    """(内容 or None, エラー文字列 or None) を返す。ファイルが無ければ (None, None)。"""
+    try:
+        with open(_done_path(out_path)) as f:
+            return json.load(f), None
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as e:
+        return None, str(e)
+
+
+def _save_done(out_path, fingerprint):
+    tmp = _done_path(out_path) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(fingerprint, f, indent=1, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, _done_path(out_path))
+
+
+def _check_done(out_path, done_fp, input_size, name):
+    """完了印を照合する。一致して出力も揃っていれば "skip"、完了印が無ければ
+    (または出力が無く処理すべきなら) None、設定違い等は RuntimeError。"""
+    done_data, done_err = _load_done(out_path)
+    if done_err is not None:
+        raise RuntimeError(
+            f"{name}: 完了印 {_done_path(out_path)} を読めません ({done_err})。"
+            "再処理するなら --force を付けてください")
+    if done_data is None:
+        return None
+    if done_data != done_fp:
+        raise RuntimeError(
+            f"{name}: 完了印の設定が今回と違います。黙って上書き／スキップはしません。"
+            f"\n  完了印: {done_data}\n  今回:   {done_fp}"
+            "\n再処理するなら --force を付けてください")
+    if os.path.exists(out_path) and os.path.getsize(out_path) == input_size:
+        return "skip"
+    if os.path.exists(out_path):
+        raise RuntimeError(
+            f"{name}: 完了印は一致しますが出力サイズが入力と一致しません "
+            f"({os.path.getsize(out_path)} != {input_size})。"
+            "再処理するなら --force を付けてください")
+    print(f"[done] {name}: 完了印はありますが出力が無いため処理します", flush=True)
+    return None
+
+
+def _done_fingerprint(cfg, fmt, total):
+    return {"version": 1,
+            "model": os.path.abspath(cfg["model_path"]) if cfg["model_path"] else None,
+            "scale": cfg["scale"],
+            "scale_mode": cfg.get("scale_mode", "fixed"),
+            "keep_move": bool(cfg["keep_move"]),
+            "format": fmt, "total": total,
+            "amp": bool(cfg.get("amp", False)),
+            "network_module": cfg.get("network_module", DEFAULT_NETWORK_MODULE)}
+
+
+# ---------------------------------------------------------------------------
 # 1 ファイル分の付け替え (ストリーミング + 件数単位の再開)
 # ---------------------------------------------------------------------------
 def relabel_file(in_path, fmt, out_path, cfg):
-    """cfg は dict: model, scale, batch, device, keep_move, progress_every。
+    """cfg は dict: model, scale, batch, device, keep_move, progress_every,
+    force, scale_mode, amp, network_module。
 
     戻り値は (状態, 処理したレコード数, QualityStats, コピー件数)。
     状態は "done" (今回処理した) か "skip" (完了済みだった)。
@@ -601,7 +716,11 @@ def relabel_file(in_path, fmt, out_path, cfg):
     total = input_size // recsize
     name = os.path.basename(in_path)
     fp_cfg = _config_fingerprint(cfg["model_path"], cfg["scale"], cfg["keep_move"])
+    done_fp = _done_fingerprint(cfg, fmt, total)
 
+    if not cfg["force"]:
+        if _check_done(out_path, done_fp, input_size, name) == "skip":
+            return "skip", total, QualityStats(), 0
     start = 0
     if not cfg["force"]:
         sc = _load_sidecar(out_path)
@@ -627,6 +746,12 @@ def relabel_file(in_path, fmt, out_path, cfg):
         elif os.path.exists(out_path) and os.path.getsize(out_path) == input_size:
             return "skip", total, QualityStats(), 0
 
+    # これから (再) 処理するので、古い完了印は先に消す。
+    # 途中で落ちても進捗サイドカーで再開でき、古い完了印で誤スキップしない。
+    try:
+        os.remove(_done_path(out_path))
+    except OSError:
+        pass
     quality = QualityStats()
     copied = 0
     cb = cshogi.Board()
@@ -647,7 +772,7 @@ def relabel_file(in_path, fmt, out_path, cfg):
                 sub = records[s:s + cfg["batch"]]
                 out_bytes, q, cp = process_subbatch(
                     sub, fmt, cfg["model"], cfg["device"], cfg["scale"],
-                    cfg["keep_move"], cb)
+                    cfg["keep_move"], cb, amp=cfg.get("amp", False))
                 fout.write(out_bytes)
                 quality.merge(q)
                 copied += cp
@@ -671,6 +796,7 @@ def relabel_file(in_path, fmt, out_path, cfg):
         os.remove(_sidecar_path(out_path))
     except OSError:
         pass
+    _save_done(out_path, done_fp)
     return "done", total, quality, copied
 
 
@@ -682,12 +808,17 @@ _W = {}
 
 
 def _worker_init(model_path, dainagon_dir, device, seed, scale, batch,
-                 keep_move, progress_every, force, threads):
+                 keep_move, progress_every, force, threads,
+                 amp=False, network_module=DEFAULT_NETWORK_MODULE,
+                 scale_mode="fixed"):
     torch.set_num_threads(threads)
-    _W["cfg"] = {"model": load_model(model_path, dainagon_dir, device, seed),
+    _W["cfg"] = {"model": load_model(model_path, dainagon_dir, device, seed,
+                                     network_module),
                  "model_path": model_path, "scale": scale, "batch": batch,
                  "device": device, "keep_move": keep_move,
-                 "progress_every": progress_every, "force": force}
+                 "progress_every": progress_every, "force": force,
+                 "amp": amp, "network_module": network_module,
+                 "scale_mode": scale_mode}
 
 
 def _worker_process(task):
@@ -705,7 +836,8 @@ def main():
     ap.add_argument("--model", default=None,
                     help="チェックポイント (.pt の state_dict、または exportonnx.py で書き出した .onnx) のパス。省略時はランダム初期化（検証専用）")
     ap.add_argument("--scale", type=float, default=600.0, help="勝率→評価値変換の Scale (既定 600)")
-    ap.add_argument("--batch", type=int, default=256, help="推論バッチサイズ")
+    ap.add_argument("--batch", type=int, default=256,
+                    help="推論バッチサイズ (GPU では 1024〜4096 くらいが目安)")
     ap.add_argument("--device", default="cpu", help="cpu / cuda")
     ap.add_argument("--dainagon-dir", default=None,
                     help="Dainagon リポジトリのルート (.pt の読み込みに使うネットワーク定義の import 元。.pt のとき必須、ONNX では不要)")
@@ -719,6 +851,12 @@ def main():
                     help="--estimate-scale で推定に使う最大レコード数 (既定 20000)")
     ap.add_argument("--keep-move", action="store_true",
                     help="指し手は元のまま残し、評価値だけ付け替える (合法手の列挙を省くので速い)")
+    ap.add_argument("--amp", action="store_true",
+                    help=".pt 推論を torch.autocast(cuda, float16) で包む "
+                         "(GPU のときだけ有効。CPU / ONNX では効果なし)")
+    ap.add_argument("--network-module", default=DEFAULT_NETWORK_MODULE,
+                    help=".pt 読み込み時のネットワーク定義モジュール "
+                         f"(既定 {DEFAULT_NETWORK_MODULE}。--dainagon-dir/train 配下から import)")
     ap.add_argument("--progress-every", type=int, default=1000000,
                     help="進捗を記録して再開可能にする間隔と、品質ログの間隔 (レコード数。既定 1000000)")
     args = ap.parse_args()
@@ -735,6 +873,18 @@ def main():
         print("[error] --dainagon-dir が必要です (.pt の読み込みには Dainagon の"
               "ネットワーク定義を使うため。ONNX なら不要)")
         return 1
+    if is_onnx and args.network_module != DEFAULT_NETWORK_MODULE:
+        print("[run] --network-module は ONNX では使われません (無視します)")
+    if args.amp and (is_onnx or not str(args.device).startswith("cuda")):
+        print("[run] --amp は .pt を GPU (cuda) で回すときだけ有効です。"
+              "今回の構成では効果はありません")
+    if not is_onnx:
+        # 不正なモジュールは処理を始める前に分かりやすく止める
+        try:
+            _import_network_class(args.dainagon_dir, args.network_module)
+        except ValueError as e:
+            print(f"[error] {e}")
+            return 1
 
     try:
         files = collect_files(args.input)
@@ -746,6 +896,7 @@ def main():
         return 1
 
     scale = args.scale
+    scale_mode = "estimate" if args.estimate_scale else "fixed"
     if args.estimate_scale:
         scale, n_sample = estimate_scale_for_input(files, args.scale_sample)
         print(f"[scale] 入力データから推定: scale={scale:.1f} "
@@ -756,8 +907,9 @@ def main():
           " (Shikibu 本体の高速経路)")
     print("[run] 合法手の列挙: cshogi (shikibu_feat に合法手生成が無いため)"
           + (" / --keep-move のため列挙しません" if args.keep_move else ""))
-    print(f"[run] scale={scale} batch={args.batch} device={args.device} "
-          f"jobs={args.jobs} keep_move={args.keep_move} "
+    print(f"[run] scale={scale} ({scale_mode}) batch={args.batch} device={args.device} "
+          f"jobs={args.jobs} keep_move={args.keep_move} amp={args.amp} "
+          f"network_module={args.network_module} "
           f"progress_every={args.progress_every} files={len(files)}")
 
     total = 0
@@ -776,27 +928,56 @@ def main():
 
     tasks = [(fp, fmt, os.path.join(args.output, os.path.basename(fp)))
              for fp, fmt in files]
+    if not args.force:
+        # 完了印の設定違いは、どのファイルも処理し始める前に止める
+        # (--jobs でも一部だけ進んでしまわないように)。
+        fp_base = {"model_path": args.model, "scale": scale,
+                   "scale_mode": scale_mode, "keep_move": args.keep_move,
+                   "amp": args.amp, "network_module": args.network_module}
+        try:
+            for fp, fmt, out_path in tasks:
+                input_size = os.path.getsize(fp)
+                _check_done(out_path,
+                            _done_fingerprint(fp_base, fmt,
+                                              input_size // RECORD_SIZES[fmt]),
+                            input_size, os.path.basename(fp))
+        except RuntimeError as e:
+            print(f"[error] {e}")
+            return 1
     if args.jobs >= 2 and len(tasks) >= 2:
         threads = max(1, (os.cpu_count() or 1) // args.jobs)
         ctx = mp.get_context("fork")
-        with ctx.Pool(processes=args.jobs, initializer=_worker_init,
-                      initargs=(args.model, args.dainagon_dir, args.device,
-                                args.seed, scale, args.batch, args.keep_move,
-                                args.progress_every, args.force, threads)) as pool:
-            for name, state, n, quality, copied in pool.imap_unordered(_worker_process, tasks):
-                record_result(name, state, n, quality, copied, time.time() - t0)
+        try:
+            with ctx.Pool(processes=args.jobs, initializer=_worker_init,
+                          initargs=(args.model, args.dainagon_dir, args.device,
+                                    args.seed, scale, args.batch, args.keep_move,
+                                    args.progress_every, args.force, threads,
+                                    args.amp, args.network_module,
+                                    scale_mode)) as pool:
+                for name, state, n, quality, copied in pool.imap_unordered(_worker_process, tasks):
+                    record_result(name, state, n, quality, copied, time.time() - t0)
+        except RuntimeError as e:
+            print(f"[error] {e}")
+            return 1
     elif tasks:
         torch.set_num_threads(os.cpu_count() or 1)
-        model = load_model(args.model, args.dainagon_dir, args.device, args.seed)
-        cfg = {"model": model, "model_path": args.model, "scale": scale,
-               "batch": args.batch, "device": args.device,
-               "keep_move": args.keep_move,
-               "progress_every": args.progress_every, "force": args.force}
-        for fp, fmt, out_path in tasks:
-            t1 = time.time()
-            state, n, quality, copied = relabel_file(fp, fmt, out_path, cfg)
-            record_result(os.path.basename(fp), state, n, quality, copied,
-                          time.time() - t1)
+        try:
+            model = load_model(args.model, args.dainagon_dir, args.device,
+                               args.seed, args.network_module)
+            cfg = {"model": model, "model_path": args.model, "scale": scale,
+                   "batch": args.batch, "device": args.device,
+                   "keep_move": args.keep_move,
+                   "progress_every": args.progress_every, "force": args.force,
+                   "amp": args.amp, "network_module": args.network_module,
+                   "scale_mode": scale_mode}
+            for fp, fmt, out_path in tasks:
+                t1 = time.time()
+                state, n, quality, copied = relabel_file(fp, fmt, out_path, cfg)
+                record_result(os.path.basename(fp), state, n, quality, copied,
+                              time.time() - t1)
+        except (RuntimeError, ValueError) as e:
+            print(f"[error] {e}")
+            return 1
 
     elapsed = time.time() - t0
     rate = f", {total / elapsed:.0f} records/s" if elapsed > 0 and total else ""

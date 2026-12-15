@@ -13,6 +13,22 @@ Shikibu のデータローダーが読み込む教師データを作る前処理
 > `chunagon_v38_main_static64_fp16.onnx` の両方で行った（下の検証結果）。
 > 本番データでの付け替え結果の棋力上の評価は、実データでの学習を通して行うこと。
 
+## v3 の変更点（PR #21 レビュー細部4点）
+
+1. **`--amp`**: .pt 推論を `torch.autocast("cuda", dtype=torch.float16)` で包む。
+   GPU（`--device cuda`）のときだけ有効で、CPU / ONNX では効果が無い旨をログに出す。
+   既定（`--amp` 無し）の出力は v2 とバイト単位で変わらない。
+2. **README に GPU バッチ目安**: `--batch` は GPU では 1024〜4096 くらいが目安
+   （`--device` の既定 cpu は変更なし）。
+3. **完了印 `.done.json`**: 出力の処理が完了したら `<出力>.done.json` に設定
+   フィンガープリント（モデル絶対パス、scale の値と固定／推定の別、keep_move、
+   形式、総件数、amp、network_module）を書く。後日同じ出力先に回したとき、
+   完了印があり設定が一致すればスキップ、設定が違えば警告して止め、`--force` を促す。
+   完了印が無い既存出力は v2 の従来挙動（進捗サイドカー／サイズ一致スキップ）。
+4. **`--network-module`**: .pt 読み込み時のネットワーク定義モジュールを指定できる
+   （既定 `network.network_chunagon_v28`）。存在しないモジュールは処理開始前に
+   分かりやすいエラーで止まる。
+
 ## v2 の変更点（PR #21 レビュー対応、2026-12-09）
 
 1. **PSV 対応**: 入力が hcpe だけだったのを、PSV (40 バイト) にも対応させた。
@@ -86,6 +102,13 @@ python relabel.py \
   **省略するとランダム初期化で動く（検証専用）**。
 - `--dainagon-dir`: Dainagon リポジトリのルート。`.pt` の読み込みに使う
   ネットワーク定義の import 元で、**.pt のときだけ必須**（ONNX では不要）。
+- `--network-module`: ネットワーク定義モジュール（既定
+  `network.network_chunagon_v28`、`--dainagon-dir/train` 配下から import し
+  `ChunagonNetV3` を使う）。ONNX では使われない。
+- `--amp`: .pt 推論を FP16 自動混合精度（`torch.autocast("cuda", float16)`）で
+  包む。GPU のときだけ有効。
+- `--batch`: 推論バッチサイズ（既定 256）。**GPU では 1024〜4096 くらいが目安**
+  （メモリと相談。ONNX がバッチ固定モデルならその固定数に合わせる）。
 - `--scale`: 勝率→評価値変換の係数。`score_cp = logit(勝率) × scale`。
   既定 600 は Dainagon 学習時 (`train.py`) の定数と一致。ネットワークを
   変えたら合わせて変えること。
@@ -117,7 +140,25 @@ python relabel.py \
   - 出力が k レコードより短い → 最初からやり直す
   - 設定（モデル・scale・keep-move）や入力サイズが記録と違う → 最初からやり直す
   - 進捗が無く、出力サイズが入力と一致 → 完了扱いでスキップ（v1 の出力とも互換）
-- 完了したら進捗ファイルは消える。
+- 完了したら進捗ファイルは消え、代わりに完了印 `<出力>.done.json` が書かれる。
+
+### 完了印（.done.json）
+
+```json
+{"version": 1, "model": "/abs/path/model.onnx", "scale": 600.0,
+ "scale_mode": "fixed", "keep_move": false, "format": "psv", "total": 839,
+ "amp": false, "network_module": "network.network_chunagon_v28"}
+```
+
+- `scale_mode` は `--scale` 固定なら `"fixed"`、`--estimate-scale` なら
+  `"estimate"`（`scale` には推定値が入る）。
+- 再実行時、完了印の設定が今回と一致すればスキップする。**設定が違えば
+  警告して止まる**（黙って上書きもスキップもしない）。再処理は `--force`。
+  完了印が読めない場合も同様に止まる。
+- 完了印が無い既存出力（v2 以前の出力など）は従来どおり、進捗サイドカー
+  による再開／出力サイズ一致でのスキップで扱う。
+- 再処理を始めると古い完了印は先に消えるので、途中で落ちても進捗
+  サイドカーで再開でき、古い完了印で誤ってスキップすることはない。
 
 ## 仕様（設計メモ準拠＋ Harumichi 2026-12-09 決定）
 
