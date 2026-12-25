@@ -118,6 +118,15 @@ def _cache_info(cfg):
     return files
 
 
+def _end_phase(st, step, target):
+    """正常に終わった学習の状態の文字。end 行の stopped_by で、何で止まったかを書き分ける。"""
+    if step >= target:
+        return "完了"
+    if st.get("stopped_by") == "max_minutes":
+        return "停止（時間の上限 max_minutes に到達。続きは同じ設定でもう一度始めると再開します）"
+    return "停止"
+
+
 def status(config_path, now=None, quick=False):
     """進み具合をまとめた dict を返す（表示とは別に、数字だけ欲しいとき用）。"""
     cfg = _cfg(config_path)
@@ -136,21 +145,25 @@ def status(config_path, now=None, quick=False):
     ends = [r for r in rows if r.get("type") == "end"]
     st = {"target_steps": target, "total_steps": total, "batch": batch, "trains": trains, "vals": vals,
           "eval_scale": starts[-1].get("eval_scale") if starts else None}
-    step = trains[-1]["step"] if trains else 0
+    # 今のステップ：train 行だけでなく、保存・検証・終わりの行も見る（log_every_steps より短い学習でも 0 にならない）
+    steps = [r["step"] for r in rows if r.get("type") in ("train", "save", "val", "end")
+             and isinstance(r.get("step"), int)]
+    step = max(steps) if steps else 0
     st["step"] = step
+    st["stopped_by"] = ends[-1].get("stopped_by") if ends else None
     st["frac"] = step / target if target else 0.0
     # 速度：直近の train 行から（局面/秒）
     recent = [r.get("positions_per_sec") for r in trains[-20:] if r.get("positions_per_sec")]
     pps = sum(recent) / len(recent) if recent else None
     st["pps"] = pps
-    st["eta"] = (target - step) * batch / pps if pps else None
+    st["eta"] = (target - step) * batch / pps if pps and not ends else None
     st["positions"] = step * batch
     st["epoch"] = trains[-1].get("epoch") if trains else None
     st["last_save"] = saves[-1]["step"] if saves else None
     alive = _proc is not None and _proc.poll() is None
     st["alive"] = alive
-    if ends and (not trains or ends[-1].get("step", -1) >= step) and not alive:
-        st["phase"] = "完了" if step >= target else "停止"
+    if ends and ends[-1].get("step", -1) >= step and not alive:
+        st["phase"] = _end_phase(st, step, target)
     elif not rows or not starts:
         st["phase"] = "準備中：データの確認・eval_scale の推定"
     elif not trains or (starts and trains and rows.index(starts[-1]) > rows.index(trains[-1])):
@@ -191,7 +204,7 @@ def status(config_path, now=None, quick=False):
         if _manual_stop:
             st["phase"] = "停止（手動）"
         elif _proc.returncode == 0:
-            st["phase"] = "完了" if step >= target else "停止（max_steps に到達）"
+            st["phase"] = _end_phase(st, step, target)
         else:
             st["phase"] = f"異常終了（終了コード {_proc.returncode}）"
     elif _proc is None and st["phase"] not in ("完了", "停止", "エラーで終了"):
