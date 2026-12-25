@@ -321,6 +321,117 @@ class JsonlLog:
         self.f.close()
 
 
+# ---------- 学習を回す枠（NNUE・DL 共通）----------
+
+class TrainLoop:
+    """学習を回す枠。NNUE（train.Trainer）と DL（train_dl.DLTrainer）が継ぎ、次だけを持つ：
+
+    - _first_fetch()：最初のバッチを読む（シャッフルバッファの充填）。(x, ev, meta) を返す
+    - _fetch()：次のバッチを読み、device へ送り始める。(x, ev, meta) を返す
+    - _train_step(x, ev, meta)：1 ステップ学習し、損失などを返す（_train_fields に渡す）
+    - _train_fields(out)：train 行に足す項目（loss・lr など）
+    - _startup_fields()：startup 行の項目
+    - _validate()：検証して val 行を書く
+    - save(reason)：checkpoint を書く
+    - _close_readers()：ローダーを閉じる
+    - cur_epoch：train 行・end 行に書く周回（学習済みの位置の周回）
+    - FINAL_VALIDATE：学習の終わりにも検証するか
+
+    枠が持つもの：先読み（次のバッチを、今のステップを積む前に読む）、train 行（時間の内訳を含む）、
+    画面の進捗と status.json、定期の検証、定期の保存（save_every_steps・save_every_minutes）、
+    止め方（max_steps・max_minutes）、終わりの保存と end 行。
+    """
+
+    FINAL_VALIDATE = False
+
+    def _emit(self, rec):
+        """log.jsonl に 1 行を書く。rec は "type" を持つ。"""
+        self.log.write(rec)
+
+    def _eta(self, now):
+        """残り秒数の見込み。この実行の train 段階の平均速度から求める（0 以上）。"""
+        done = self.step - self.step_train0
+        if done <= 0:
+            return None
+        return max(0.0, (self.t["max_steps"] - self.step) * (now - self.t_train0) / done)
+
+    def _progress_due(self, now):
+        pe = self.t["progress_every_sec"]
+        if pe > 0:
+            return now - self.last_print >= pe
+        return self.step % self.t["log_every_steps"] == 0
+
+    def _report(self, now):
+        """画面に進捗を1行出し、status.json を書く。"""
+        t = self.t
+        eta = self._eta(now)
+        pps = self.pos_since_print / max(now - self.last_print, 1e-9)
+        pct = 100.0 * self.step / t["max_steps"]
+        print(f"[{pct:5.1f}%] step {self.step:,} / {t['max_steps']:,}  残り {fmt_sec(eta)}  {pps / 1e4:.1f}万局面/秒",
+              flush=True)
+        self.status.progress(self.step, t["max_steps"], eta)
+        self.last_print, self.pos_since_print, self.printed_step = now, 0, self.step
+
+    def _time_up(self):
+        mm = float(self.t.get("max_minutes", 0) or 0)
+        return mm > 0 and time.monotonic() - self.t0 >= mm * 60.0
+
+    def _save_due(self):
+        se = self.t.get("save_every_steps", 0) or 0
+        periodic = se > 0 and self.step % se == 0
+        return periodic or time.monotonic() - self.last_save >= self.t["save_every_minutes"] * 60.0
+
+    def run(self):
+        t = self.t
+        t_fill = time.monotonic()
+        self.pending = self._first_fetch()
+        self.timing["first_batch"] = time.monotonic() - t_fill
+        self._emit({"type": "startup", "seconds": {k: round(v, 3) for k, v in self.timing.items()},
+                    **self._startup_fields()})
+        self.status.enter("train", self.log)
+        self.t_train0, self.step_train0 = time.monotonic(), self.step
+        # 時間の内訳は train 段階から数える（シャッフルバッファの充填は startup 行の first_batch にある）
+        self.wait_sec, self.last_log = 0.0, self.t_train0
+        self.last_print, self.printed_step = self.t_train0, None
+        while self.step < t["max_steps"] and not self._time_up():
+            cur, self.pending = self.pending, None
+            if self.step + 1 < t["max_steps"]:
+                # 次のバッチを、今のステップの計算を積む前に読んで送り始める（読み込みと計算を重ねる）
+                self.pending = self._fetch()
+            out = self._train_step(*cur)
+            now = time.monotonic()
+            if self.step % t["log_every_steps"] == 0:
+                self._emit({
+                    "type": "train", "step": self.step, "epoch": self.cur_epoch, **self._train_fields(out),
+                    "bad_records": self.bad_records, "progress": self.step / t["max_steps"],
+                    "eta_sec": self._eta(now),
+                    "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
+                    "elapsed_sec": now - self.t0,
+                    **step_timing(self.wait_sec, now - self.last_log, self.device),
+                })
+                self.last_log, self.pos_since_log, self.wait_sec = now, 0, 0.0
+            if self._progress_due(now):
+                self._report(now)
+            if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
+                self._validate()
+            if self._save_due():
+                self.save("periodic")
+        if self.printed_step != self.step:
+            self._report(time.monotonic())
+        if self.FINAL_VALIDATE and self.val is not None and (
+                t["val_every_steps"] == 0 or self.step % t["val_every_steps"] != 0):
+            self._validate()
+        if self.saved_step != self.step:
+            self.save("final")
+        self._emit({"type": "end", "step": self.step, "epoch": self.cur_epoch,
+                    "elapsed_sec": time.monotonic() - self.t0,
+                    "stopped_by": "max_steps" if self.step >= t["max_steps"] else "max_minutes"})
+        self.log.close()
+        self._close_readers()
+        self.status.progress(self.step, t["max_steps"], 0.0)
+        self.status.enter("done")
+
+
 # ---------- main の枠 ----------
 
 def make_parser(prog, force_unlock_help):

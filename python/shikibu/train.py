@@ -29,7 +29,8 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   apply_quick, check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
-                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader)
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
+                                  TrainLoop)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
@@ -389,7 +390,7 @@ def evaluate(model, val, eval_scale, lam, device=None, fast=False):
 
 # ---------- 学習 ----------
 
-class Trainer:
+class Trainer(TrainLoop):
     def __init__(self, cfg, resume, status=None):
         self.cfg = cfg
         self.status = status or Status(cfg["output"]["out_dir"])
@@ -650,95 +651,41 @@ class Trainer:
             "n_files": len(self.paths), "scale_positions_used": self.scale_used, "config": self.cfg,
         })
 
-    def _eta(self, now):
-        """残り秒数の見込み。この実行の train 段階の平均速度から求める（0 以上）。"""
-        done = self.step - self.step_train0
-        if done <= 0:
-            return None
-        return max(0.0, (self.t["max_steps"] - self.step) * (now - self.t_train0) / done)
+    # ---- 回す枠（train_common.TrainLoop）に渡す部分 ----
 
-    def _progress_due(self, now):
-        pe = self.t["progress_every_sec"]
-        if pe > 0:
-            return now - self.last_print >= pe
-        return self.step % self.t["log_every_steps"] == 0
+    @property
+    def cur_epoch(self):
+        return self.epoch
 
-    def _report(self, now):
-        """画面に進捗を1行出し、status.json を書く。"""
-        t = self.t
-        eta = self._eta(now)
-        pps = self.pos_since_print / max(now - self.last_print, 1e-9)
-        pct = 100.0 * self.step / t["max_steps"]
-        print(f"[{pct:5.1f}%] step {self.step:,} / {t['max_steps']:,}  残り {fmt_sec(eta)}  {pps / 1e4:.1f}万局面/秒",
-              flush=True)
-        self.status.progress(self.step, t["max_steps"], eta)
-        self.last_print, self.pos_since_print, self.printed_step = now, 0, self.step
-
-    def run(self):
-        t = self.t
-        save_interval = t["save_every_minutes"] * 60.0
-        self.pending = None
-        t_fill = time.monotonic()
+    def _first_fetch(self):
+        pending = None
         if self.d["shuffle_buffer"] > 0 and self.d["shuffle_warm"] == 0:
             self.status.enter("buffer_fill", self.log)
-            self.pending = self._fetch()  # 最初の1回でシャッフルバッファを満たす
-        if self.pending is None and self.step < t["max_steps"]:
-            self.pending = self._fetch()  # shuffle_warm > 0 のときは、少ない件数から始める（M9）
-        self.timing["first_batch"] = time.monotonic() - t_fill
-        self.log.write({"type": "startup", "seconds": {k: round(v, 3) for k, v in self.timing.items()},
-                        "cache": self.cache_state, "check_mode": self.d["check_mode"],
-                        "scale_positions_used": self.scale_used, "shuffle_warm": self.d["shuffle_warm"],
-                        "ft_forward": t["ft_forward"], "ft_grad": t["ft_grad"],
-                        "ft_optimizer": t["ft_optimizer"], "fast": t["fast"]})
-        self.status.enter("train", self.log)
-        self.t_train0, self.step_train0 = time.monotonic(), self.step
-        # 時間の内訳は train 段階から数える（シャッフルバッファの充填は startup 行の first_batch にある）
-        self.wait_sec, self.last_log = 0.0, self.t_train0
-        self.last_print, self.printed_step = self.t_train0, None
-        while self.step < t["max_steps"]:
-            cur, self.pending = self.pending, None
-            if self.step + 1 < t["max_steps"]:
-                # 次のバッチを、今のステップの計算を積む前に読んで送り始める（読み込みと計算を重ねる）
-                self.pending = self._fetch()
-            loss, lr = self._train_step(*cur)
+            pending = self._fetch()  # 最初の1回でシャッフルバッファを満たす
+        if pending is None and self.step < self.t["max_steps"]:
+            pending = self._fetch()  # shuffle_warm > 0 のときは、少ない件数から始める（M9）
+        return pending
 
-            now = time.monotonic()
-            if self.step % t["log_every_steps"] == 0:
-                self.log.write({
-                    "type": "train", "step": self.step, "epoch": self.epoch,
-                    "loss": float(loss.item()), "lr": lr, "bad_records": self.bad_records,
-                    "progress": self.step / t["max_steps"], "eta_sec": self._eta(now),
-                    "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
-                    "elapsed_sec": now - self.t0,
-                    **step_timing(self.wait_sec, now - self.last_log, self.device),
-                })
-                self.last_log = now
-                self.pos_since_log = 0
-                self.wait_sec = 0.0
-            if self._progress_due(now):
-                self._report(now)
+    def _startup_fields(self):
+        t, d = self.t, self.d
+        return {"cache": self.cache_state, "check_mode": d["check_mode"],
+                "scale_positions_used": self.scale_used, "shuffle_warm": d["shuffle_warm"],
+                "ft_forward": t["ft_forward"], "ft_grad": t["ft_grad"],
+                "ft_optimizer": t["ft_optimizer"], "fast": t["fast"]}
 
-            if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
-                tv = time.monotonic()
-                val_loss, val_mse = evaluate(self.model, self.val, self.eval_scale, self.lam,
-                                             device=self.device, fast=t["fast"])
-                self.log.write({"type": "val", "step": self.step, "val_loss": val_loss, "val_mse": val_mse,
-                                "seconds": round(time.monotonic() - tv, 3)})
+    def _train_fields(self, out):
+        loss, lr = out
+        return {"loss": float(loss.item()), "lr": lr}
 
-            periodic = t["save_every_steps"] > 0 and self.step % t["save_every_steps"] == 0
-            if periodic or time.monotonic() - self.last_save >= save_interval:
-                self.save("periodic")
+    def _validate(self):
+        tv = time.monotonic()
+        val_loss, val_mse = evaluate(self.model, self.val, self.eval_scale, self.lam,
+                                     device=self.device, fast=self.t["fast"])
+        self._emit({"type": "val", "step": self.step, "val_loss": val_loss, "val_mse": val_mse,
+                    "seconds": round(time.monotonic() - tv, 3)})
 
-        if self.printed_step != self.step:
-            self._report(time.monotonic())
-        if self.saved_step != self.step:
-            self.save("final")
-        self.log.write({"type": "end", "step": self.step, "epoch": self.epoch,
-                        "elapsed_sec": time.monotonic() - self.t0})
-        self.log.close()
+    def _close_readers(self):
         self.reader.close()
-        self.status.progress(self.step, t["max_steps"], 0.0)
-        self.status.enter("done")
 
 
 def parse_args(argv):

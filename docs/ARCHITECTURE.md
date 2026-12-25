@@ -186,6 +186,8 @@ Python からは `shikibu_feat` という名前で呼びます（`Cargo.toml` �
 
 ## 8. 学習ループ（`train.py`）
 
+> NNUE（`train.Trainer`）と DL（`train_dl.DLTrainer`）は、共通の部品を使います（`train_common`）：checkpoint の読み書き（`open_checkpoint`・`save_checkpoint`）、周回しながら読む `EpochReader`、学習を回す枠 `TrainLoop`（先読み・train 行・進捗・定期の検証と保存・`max_steps`／`max_minutes` での止め方・end 行）。各学習器が持つのは、ローダーの作り方、1 ステップの中身（順伝播・損失・更新）、検証、checkpoint の中身です。
+
 ### 8.1 初期化と再開
 
 1. 設定を読み、検査する（`load_config` → `validate`）。
