@@ -81,6 +81,7 @@ Python からは `shikibu_feat` という名前で呼びます（`Cargo.toml` �
 | `dl_networks.py` | DL のネットワーク（M11）：構造の名前の読み取り（`parse_dl`）、ブロックの登録表（`BLOCKS`・`register_block`）、`build_dl`、`describe_dl`（macs・params）、`PRESETS` |
 | `train_dl.py` | DL の学習ループ（M11）：`python -m shikibu.train_dl`。損失・検証・保存と再開・`max_minutes`。`train.py` の部品（設定の読み込みの型、ロック、`Status`、`JsonlLog`、`lr_factor`、`epoch_perm`、eval_scale の推定）を使い回す |
 | `cli.py`・`__main__.py` | 入口 `python -m shikibu <コマンド>`（`train`・`export`・`quantsim`・`data`）。引数はそのまま各モジュールの `main` に渡す。`train` は `train_common.is_dl_config` で NNUE と DL を振り分ける |
+| `colab.py` | Colab（と手元の Linux）の準備：`setup()` が、Rust のソースの指紋と Python の版に合う wheel を `wheel_dir/<指紋>/` から選んで入れ、無ければ maturin で作って保存する。Python 側は `pip install -e`（依存は入れ直さない） |
 | `data_tools.py` | データの CLI（`stats`・`estimate-scale`・`shuffle`）。`python -m shikibu data` と `tools/shk_tools.py` の中身 |
 | `__init__.py` | パッケージの説明だけ |
 
