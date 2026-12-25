@@ -1,4 +1,4 @@
-"""Shikibu の入口（python -m shikibu <コマンド> …）。
+"""Shikibu の入口（python -m shikibu <コマンド> …。pip install -e . で入れたなら shikibu <コマンド> …）。
 
   python -m shikibu train    --config X.toml [--resume] [--force-unlock]   学習（NNUE と DL を設定で振り分ける）
   python -m shikibu export   --checkpoint C --out F [--fv-scale N]         重みの書き出し（.shk・nn.bin）
@@ -25,7 +25,8 @@ COMMANDS = {
 
 
 def usage():
-    lines = ["使い方: python -m shikibu <コマンド> [引数…]", "", "コマンド:"]
+    lines = ["使い方: python -m shikibu <コマンド> [引数…]（pip install -e . で入れたなら shikibu <コマンド> でもよい）",
+             "", "コマンド:"]
     width = max(len(n) for n in COMMANDS)
     for name, (desc, _) in COMMANDS.items():
         lines.append(f"  {name:<{width}}  {desc}")

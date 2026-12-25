@@ -41,14 +41,16 @@ docs/                設計書と文書（下の一覧）
 
 ## すぐ始める
 
-### Colab で学習する
+### Colab で学習する（コードを書き換えない）
 
-1. 学習データ（PSV）と、出力先のフォルダを Google Drive に用意する。
-2. `notebooks/colab_train.ipynb` を開き、ランタイムを GPU にする。
-3. 節 2 の**設定セル**の `<…>` の目印を、自分の環境の値に書き換える。
-4. 節 1 から順に実行する。学習の途中で、`mon.watch()` の表示を止めないでください（`docs/OPERATIONS.md` の 1）。
+1. `notebooks/colab_run.ipynb` を開き、ランタイムを GPU にする。
+2. 節 2 の**フォーム**に、学習の名前（`RUN`）を入れる。新しい学習なら、`NETWORK`（プリセット `A`・`B`・`X2` か構造の名前）と、学習データの場所（`DATA_GLOB`）も入れる。
+3. 上から順に実行する。設定は Drive の `shikibu/runs/<学習の名前>/config.toml` にでき、出力も同じフォルダに書く。
+   細かい値は、その `config.toml` を Drive 上で書き換える。初めは `QUICK`（お試し）のまま実行して、動くことを確かめる。
 
-詳しい手順は **[docs/GUIDE_COLAB.md](docs/GUIDE_COLAB.md)** にあります。
+NNUE も DL も同じノートブックで動きます。準備（wheel の選択・ビルド・`pip install -e`）は `shikibu.colab.setup()` が行います。
+
+従来のノートブック（`colab_train.ipynb`・`colab_dl.ipynb`・`shikibu_lab.ipynb`）もそのまま使えます。手順は **[docs/GUIDE_COLAB.md](docs/GUIDE_COLAB.md)** にあります。
 
 ### 手元の PC で動かす
 
@@ -56,10 +58,13 @@ Linux で動作を確かめています。仮想環境はリポジトリの外�
 
 ```
 python -m venv ~/venvs/shikibu && . ~/venvs/shikibu/bin/activate
-pip install maturin pytest numpy cshogi torch
+pip install -e ".[dev]"                                   # 学習器（python/shikibu）と、テスト・ビルドに要るもの
 maturin develop --release -m crates/shk_feat/Cargo.toml   # Rust の拡張を入れる（仮想環境が必要）
 python -m pytest -q tests                                 # 全件が通ることを確認する
 ```
+
+`pip install -e .` で入れると、`PYTHONPATH=python` を付けなくても、どのフォルダからでも `shikibu <コマンド>`（または `python -m shikibu <コマンド>`）で動きます。
+リポジトリを更新すれば、入れ直さなくても新しいコードで動きます（編集可能な形で入るため）。以下の例の `PYTHONPATH=python` は、`pip install -e .` をしていないときに要るものです。
 
 学習は、ひな形の設定をコピーして、`<…>` の目印を手元の値に書き換えたファイルで行います。
 

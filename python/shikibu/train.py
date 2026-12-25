@@ -26,15 +26,24 @@ from shikibu.lock import TrainLock
 from shikibu.optim import CombinedOptimizer, LazyAdamRows, is_lazy_state
 # 共通部品（train_common）。このモジュールの名前空間にも残る（従来の参照先を変えないため）
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
-                                  check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
+                                  apply_quick, check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
-                                  run_guarded, sample_scale_positions, seed_everything)
+                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything,
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
+                                  TrainLoop)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 LIMIT = 127.0 / 64.0  # §F3.3 の Linear の重みの範囲
+# 再開に要る checkpoint の項目（欠けていれば、読む前に理由を出して止める）
+CHECKPOINT_KEYS = ("model", "optimizer", "step", "epoch", "loader_state", "eval_scale", "eval_scale_source",
+                   "lam", "network", "rng")
+# 学習器が読む特徴の番号と区切りの型。int32 は int64 の半分の大きさで、固定メモリへの写しと GPU への転送が半分になる。
+# nn.EmbeddingBag・Triton のカーネルの結果は int64 と同じ（足す順番は変わらない）。
+INDEX_DTYPE = "int32"
+
 BATCH_KEYS = ("stm_indices", "stm_offsets", "nstm_indices", "nstm_offsets", "score", "result", "kings")
 
 DEFAULTS = {
@@ -71,7 +80,9 @@ DEFAULTS = {
         "deterministic": False,
         "save_every_steps": 0,
         "save_every_minutes": 30.0,
+        "max_minutes": 0,         # 0 なら無制限。> 0 なら、この分数で保存して正常に終わる（DL と同じ）
         "val_every_steps": 0,
+        "val_at_end": True,       # 学習の終わりにも検証する（val_path があるとき。DL と同じ）
         "val_positions": 100_000,
         "log_every_steps": 100,
         "progress_every_sec": 30.0,
@@ -83,6 +94,11 @@ DEFAULTS = {
     },
     "output": {"out_dir": ""},
 }
+
+
+# お試し（--quick）の上書き：数分で終わる量（バッチ 65536 なら約 1.3 億局面）。検証は 500 ステップごと
+QUICK = {"train.max_steps": 2000, "train.total_steps": 2000, "train.val_every_steps": 500,
+         "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000, "data.shuffle_warm": 0}
 
 
 # ---------- 設定 ----------
@@ -117,6 +133,10 @@ def validate(cfg):
     _check_min(t, "save_every_steps", 0)  # 0 は無効
     _check_min(t, "val_every_steps", 0)   # 0 は無効
     _check_min(t, "progress_every_sec", 0.0)
+    _check_min(t, "max_minutes", 0.0)   # 0 は無制限
+    _check_min(t, "save_every_minutes", 0.0)  # 0 は時間では保存しない
+    if not isinstance(t["val_at_end"], bool):
+        raise ValueError("train.val_at_end は true か false")
     if d["check_mode"] not in ("sample", "probe", "full"):
         raise ValueError('data.check_mode は "sample"・"probe"・"full" のどれか')
     _check_min(d, "probe_records", 3)
@@ -380,14 +400,14 @@ def evaluate(model, val, eval_scale, lam, device=None, fast=False):
 
 # ---------- 学習 ----------
 
-class Trainer:
+class Trainer(TrainLoop):
     def __init__(self, cfg, resume, status=None):
         self.cfg = cfg
         self.status = status or Status(cfg["output"]["out_dir"])
         d, m, t, o = cfg["data"], cfg["model"], cfg["train"], cfg["output"]
         self.d, self.t = d, t
         self.out_dir = o["out_dir"]
-        self.ckpt_path = os.path.join(self.out_dir, "checkpoint.pt")
+        self.ckpt_path = checkpoint_path(self.out_dir)
         self.lam = float(t["lam"])
         self.paths = train_paths(d)
         self.saved_step = -1
@@ -397,15 +417,9 @@ class Trainer:
         self.cache_state = "off"  # 確認の結果のキャッシュ："off"・"hit"・"miss"
         self.lazy = t["ft_optimizer"] == "lazy_adam"
 
-        ck = None
-        if os.path.exists(self.ckpt_path):
-            if not resume:
-                raise FileExistsError(f"{self.ckpt_path} がある。続けるなら --resume を付ける（上書きはしない）")
-            ck = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
-            if ck["network"] != self.network or ck["lam"] != self.lam:
-                raise ValueError("checkpoint の network / lam が設定と違う")
-        elif resume:
-            print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
+        ck = open_checkpoint(self.ckpt_path, resume, required=CHECKPOINT_KEYS)
+        if ck is not None and (ck["network"] != self.network or ck["lam"] != self.lam):
+            raise ValueError("checkpoint の network / lam が設定と違う")
 
         self.device = pick_device(t["device"])
         configure_runtime(t)
@@ -450,19 +464,20 @@ class Trainer:
         self.last_log = self.t0
         self.pos_since_log = 0
         self.pos_since_print = 0
+        self.wait_sec = 0.0  # 直前の train 行からの、ローダーを待った秒数
         self._write_start()
-        self.loader = None
+        self.reader = None
         self.cache_seen = 0
         if d["cache_dir"]:
             self.status.enter("prefetch", self.log)
         # 壊れたレコードの数（M8.1）。学習済みの位置までの合計を checkpoint に書く。再開したら、その値から続ける。
         self.bad_base = int(ck["bad_records"]) if ck is not None and "bad_records" in ck else 0
-        self.bad_closed = 0      # 閉じたローダーで飛ばした数（周回をまたいで足す）
         self.bad_records = self.bad_base
         self.bad_announced = False
-        self._open_loader(loader_state, self.epoch, self.perm)
-        # 学習済みの位置（checkpoint に書く）。先読みの位置（rd_*）とは分けて持つ（M8）
-        self.loader_state = dict(self.loader.state())
+        self.reader = EpochReader(self.paths, self._make_loader, lambda epoch: self.t["seed"],
+                                  epoch=self.epoch, perm=self.perm, state=loader_state, on_open=self._on_open)
+        # 学習済みの位置（checkpoint に書く）。先読みの位置（reader の位置）とは分けて持つ（M8）
+        self.loader_state = dict(self.reader.loader.state())
 
     def _check_missing(self, missing, setting):
         """勝敗の欠損の扱い（§S4）。欠損のときに使えない組み合わせは止める。"""
@@ -545,7 +560,7 @@ class Trainer:
         if not self.d["val_path"]:
             return None
         loader = shikibu_feat.BatchLoader([self.d["val_path"]], self.t["val_positions"], self.version,
-                                          0, 0, self.d["num_threads"])
+                                          0, 0, self.d["num_threads"], index_dtype=INDEX_DTYPE)
         batch = next(loader, None)
         n_bad = loader.skipped()
         del loader
@@ -555,44 +570,40 @@ class Trainer:
             raise RuntimeError("検証データが空")
         return to_device(batch, self.device)
 
-    def _open_loader(self, state, epoch, perm):
+    def _on_open(self):
+        self.cache_seen = 0  # 新しいローダーのキャッシュの記録は 0 件から
+
+    def _make_loader(self, paths, epoch, state):
+        """周回 epoch のローダー（paths はその周回の順番に並べたもの）。周回の扱いは EpochReader。"""
         d, t = self.d, self.t
-        if self.loader is not None:
-            self.bad_closed += self.loader.skipped()  # 閉じるローダーで飛ばした数を残す（M8.1）
-        self.loader = None  # 前のローダーを止めてからでないと、キャッシュ先を作り直せない
-        self.cache_seen = 0
-        self.rd_epoch, self.rd_perm = epoch, perm  # ローダーが今いる周回と順番（先読みの位置）
-        paths = [self.paths[i] for i in perm]  # 周回ごとの順番
-        self.loader = shikibu_feat.BatchLoader(
+        return shikibu_feat.BatchLoader(
             paths, t["batch_size"], self.version,
             shuffle_buffer=d["shuffle_buffer"], seed=t["seed"] + epoch,
             num_threads=d["num_threads"], cache_dir=d["cache_dir"] or None,
             max_cached=d["max_cached"], resume_state=state, shuffle_warm=d["shuffle_warm"],
+            index_dtype=INDEX_DTYPE,
         )
 
     def _fetch(self):
-        """次のバッチを読み、device へ送り始める。読んだ位置（周回・順番・loader_state）も一緒に返す（M8）。"""
-        batch = next(self.loader, None)
-        if batch is None:  # 1周終わった。次の周は seed + 周回番号 の順番で
-            self.rd_epoch += 1
-            self.rd_perm = epoch_perm(len(self.paths), self.t["seed"], self.rd_epoch)
-            self._open_loader(None, self.rd_epoch, self.rd_perm)
-            batch = next(self.loader, None)
-            if batch is None:
-                raise RuntimeError("局面が1つも読めなかった")
-        bad = self.bad_base + self.bad_closed + self.loader.skipped()
+        """次のバッチを読み、device へ送り始める。読んだ位置（周回・順番・loader_state）も一緒に返す（M8）。
+        ローダーを待った時間（周回の境目の作り直しを含む）を self.wait_sec に足す（log の data_wait_sec）。"""
+        t0 = time.monotonic()
+        batch = self.reader.next()  # 1周終わったら、次の周は seed + 周回番号 の順番で
+        if batch is None:
+            raise RuntimeError("局面が1つも読めなかった")
+        self.wait_sec += time.monotonic() - t0
+        bad = self.bad_base + self.reader.skipped()
         if bad > 0 and not self.bad_announced:
             print(f"壊れたレコードを飛ばしました（ここまでに {bad} 件）。学習は続けます", flush=True)
             self.bad_announced = True
-        meta = {"epoch": self.rd_epoch, "perm": self.rd_perm, "loader_state": dict(self.loader.state()),
-                "bad": bad}
+        meta = {**self.reader.position(), "bad": bad}
         x, ev = self.prefetch.send(batch)
         return x, ev, meta
 
     def _emit_cache(self):
         if not self.d["cache_dir"]:
             return
-        stats = self.loader.cache_stats()
+        stats = self.reader.loader.cache_stats()
         new = list(stats[self.cache_seen:])
         self.cache_seen = len(stats)
         self.log.write({"type": "cache", "step": self.step, "epoch": self.epoch,
@@ -614,12 +625,11 @@ class Trainer:
             "file_perm": self.perm,
             "bad_records": self.bad_records,
         }
-        tmp = self.ckpt_path + ".tmp"
-        torch.save(state, tmp)
-        os.replace(tmp, self.ckpt_path)  # 途中で切れても古い checkpoint.pt が残るように改名で置き換える
+        sec = save_checkpoint(self.ckpt_path, state)  # 途中で切れても古い checkpoint.pt が残る
         self.last_save = time.monotonic()
         self.saved_step = self.step
-        self.log.write({"type": "save", "step": self.step, "epoch": self.epoch, "reason": reason})
+        self.log.write({"type": "save", "step": self.step, "epoch": self.epoch, "reason": reason,
+                        "seconds": round(sec, 3)})
         self._emit_cache()
 
     def _train_step(self, x, ev, meta):
@@ -652,89 +662,41 @@ class Trainer:
             "n_files": len(self.paths), "scale_positions_used": self.scale_used, "config": self.cfg,
         })
 
-    def _eta(self, now):
-        """残り秒数の見込み。この実行の train 段階の平均速度から求める（0 以上）。"""
-        done = self.step - self.step_train0
-        if done <= 0:
-            return None
-        return max(0.0, (self.t["max_steps"] - self.step) * (now - self.t_train0) / done)
+    # ---- 回す枠（train_common.TrainLoop）に渡す部分 ----
 
-    def _progress_due(self, now):
-        pe = self.t["progress_every_sec"]
-        if pe > 0:
-            return now - self.last_print >= pe
-        return self.step % self.t["log_every_steps"] == 0
+    @property
+    def cur_epoch(self):
+        return self.epoch
 
-    def _report(self, now):
-        """画面に進捗を1行出し、status.json を書く。"""
-        t = self.t
-        eta = self._eta(now)
-        pps = self.pos_since_print / max(now - self.last_print, 1e-9)
-        pct = 100.0 * self.step / t["max_steps"]
-        print(f"[{pct:5.1f}%] step {self.step:,} / {t['max_steps']:,}  残り {fmt_sec(eta)}  {pps / 1e4:.1f}万局面/秒",
-              flush=True)
-        self.status.progress(self.step, t["max_steps"], eta)
-        self.last_print, self.pos_since_print, self.printed_step = now, 0, self.step
-
-    def run(self):
-        t = self.t
-        save_interval = t["save_every_minutes"] * 60.0
-        self.pending = None
-        t_fill = time.monotonic()
+    def _first_fetch(self):
+        pending = None
         if self.d["shuffle_buffer"] > 0 and self.d["shuffle_warm"] == 0:
             self.status.enter("buffer_fill", self.log)
-            self.pending = self._fetch()  # 最初の1回でシャッフルバッファを満たす
-        if self.pending is None and self.step < t["max_steps"]:
-            self.pending = self._fetch()  # shuffle_warm > 0 のときは、少ない件数から始める（M9）
-        self.timing["first_batch"] = time.monotonic() - t_fill
-        self.log.write({"type": "startup", "seconds": {k: round(v, 3) for k, v in self.timing.items()},
-                        "cache": self.cache_state, "check_mode": self.d["check_mode"],
-                        "scale_positions_used": self.scale_used, "shuffle_warm": self.d["shuffle_warm"],
-                        "ft_forward": t["ft_forward"], "ft_grad": t["ft_grad"],
-                        "ft_optimizer": t["ft_optimizer"], "fast": t["fast"]})
-        self.status.enter("train", self.log)
-        self.t_train0, self.step_train0 = time.monotonic(), self.step
-        self.last_print, self.printed_step = self.t_train0, None
-        while self.step < t["max_steps"]:
-            cur, self.pending = self.pending, None
-            if self.step + 1 < t["max_steps"]:
-                # 次のバッチを、今のステップの計算を積む前に読んで送り始める（読み込みと計算を重ねる）
-                self.pending = self._fetch()
-            loss, lr = self._train_step(*cur)
+            pending = self._fetch()  # 最初の1回でシャッフルバッファを満たす
+        if pending is None and self.step < self.t["max_steps"]:
+            pending = self._fetch()  # shuffle_warm > 0 のときは、少ない件数から始める（M9）
+        return pending
 
-            now = time.monotonic()
-            if self.step % t["log_every_steps"] == 0:
-                self.log.write({
-                    "type": "train", "step": self.step, "epoch": self.epoch,
-                    "loss": float(loss.item()), "lr": lr, "bad_records": self.bad_records,
-                    "progress": self.step / t["max_steps"], "eta_sec": self._eta(now),
-                    "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
-                    "elapsed_sec": now - self.t0,
-                })
-                self.last_log = now
-                self.pos_since_log = 0
-            if self._progress_due(now):
-                self._report(now)
+    def _startup_fields(self):
+        t, d = self.t, self.d
+        return {"cache": self.cache_state, "check_mode": d["check_mode"],
+                "scale_positions_used": self.scale_used, "shuffle_warm": d["shuffle_warm"],
+                "ft_forward": t["ft_forward"], "ft_grad": t["ft_grad"],
+                "ft_optimizer": t["ft_optimizer"], "fast": t["fast"]}
 
-            if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
-                val_loss, val_mse = evaluate(self.model, self.val, self.eval_scale, self.lam,
-                                             device=self.device, fast=t["fast"])
-                self.log.write({"type": "val", "step": self.step, "val_loss": val_loss, "val_mse": val_mse})
+    def _train_fields(self, out):
+        loss, lr = out
+        return {"loss": float(loss.item()), "lr": lr}
 
-            periodic = t["save_every_steps"] > 0 and self.step % t["save_every_steps"] == 0
-            if periodic or time.monotonic() - self.last_save >= save_interval:
-                self.save("periodic")
+    def _validate(self):
+        tv = time.monotonic()
+        val_loss, val_mse = evaluate(self.model, self.val, self.eval_scale, self.lam,
+                                     device=self.device, fast=self.t["fast"])
+        self._emit({"type": "val", "step": self.step, "val_loss": val_loss, "val_mse": val_mse,
+                    "seconds": round(time.monotonic() - tv, 3)})
 
-        if self.printed_step != self.step:
-            self._report(time.monotonic())
-        if self.saved_step != self.step:
-            self.save("final")
-        self.log.write({"type": "end", "step": self.step, "epoch": self.epoch,
-                        "elapsed_sec": time.monotonic() - self.t0})
-        self.log.close()
-        self.loader = None
-        self.status.progress(self.step, t["max_steps"], 0.0)
-        self.status.enter("done")
+    def _close_readers(self):
+        self.reader.close()
 
 
 def parse_args(argv):
@@ -758,6 +720,9 @@ def main(argv=None):
             return train_dl.main(raw_argv)
         cfg = load_config(args.config)
         check_placeholders(cfg)
+        resolve_auto(cfg, args.config)  # out_dir を省いたら設定ファイルのフォルダ、num_threads = 0 なら自動
+        if args.quick:
+            apply_quick(cfg, QUICK)
         validate(cfg)
         out_dir = cfg["output"]["out_dir"]
         ctx.lock = TrainLock.acquire(out_dir, force=args.force_unlock)  # 何かを書く前に、二重起動を確かめる

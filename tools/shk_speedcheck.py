@@ -75,7 +75,8 @@ def main():
             cleanup()
 
     def loader():
-        return shikibu_feat.BatchLoader(paths, B, ver, shuffle_buffer=0, seed=0, num_threads=args.threads)
+        return shikibu_feat.BatchLoader(paths, B, ver, shuffle_buffer=0, seed=0, num_threads=args.threads,
+                                         index_dtype=train.INDEX_DTYPE)
 
     def new_model(flags=None):
         m = networks.build(args.network).to(dev)
@@ -297,7 +298,7 @@ def main():
     ):
         def run_f(label=label, kw=kw):
             t = time.perf_counter()
-            it = shikibu_feat.BatchLoader(all_paths, B, ver, seed=0, num_threads=args.threads,
+            it = shikibu_feat.BatchLoader(all_paths, B, ver, seed=0, num_threads=args.threads, index_dtype=train.INDEX_DTYPE,
                                           cache_dir=args.cache_dir or None, **kw)
             next(it)
             print(f"{label}: 最初のバッチまで {time.perf_counter() - t:6.1f} 秒", flush=True)
