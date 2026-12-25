@@ -56,10 +56,13 @@ Linux で動作を確かめています。仮想環境はリポジトリの外�
 
 ```
 python -m venv ~/venvs/shikibu && . ~/venvs/shikibu/bin/activate
-pip install maturin pytest numpy cshogi torch
+pip install -e ".[dev]"                                   # 学習器（python/shikibu）と、テスト・ビルドに要るもの
 maturin develop --release -m crates/shk_feat/Cargo.toml   # Rust の拡張を入れる（仮想環境が必要）
 python -m pytest -q tests                                 # 全件が通ることを確認する
 ```
+
+`pip install -e .` で入れると、`PYTHONPATH=python` を付けなくても、どのフォルダからでも `shikibu <コマンド>`（または `python -m shikibu <コマンド>`）で動きます。
+リポジトリを更新すれば、入れ直さなくても新しいコードで動きます（編集可能な形で入るため）。以下の例の `PYTHONPATH=python` は、`pip install -e .` をしていないときに要るものです。
 
 学習は、ひな形の設定をコピーして、`<…>` の目印を手元の値に書き換えたファイルで行います。
 

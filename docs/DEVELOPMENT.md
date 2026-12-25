@@ -65,13 +65,16 @@ M2〜M4 では、変更禁止ファイルが zip（「キット」）で届き�
 ### 3.1 環境
 
 - Python 3.13 と、仮想環境を使ってください（`maturin develop` は仮想環境が無いと動きません。REPORT_M1）。
-- 必要なパッケージ：`maturin`・`pytest`・`numpy`・`cshogi`・`torch`（M3・M4 のテストが使います）。
+- 必要なパッケージ：`maturin`・`pytest`・`numpy`・`cshogi`・`torch`（M3・M4 のテストが使います）。`pyproject.toml` の `dev` にまとめてあります。
 
 ```
 python -m venv .venv && . .venv/bin/activate
-pip install maturin pytest numpy cshogi torch
+pip install -e ".[dev]"
 maturin develop --release -m crates/shk_feat/Cargo.toml
 ```
+
+- `pip install -e .` は Python 側（`python/shikibu`）だけを入れます。Rust の拡張（`shikibu_feat`）は、今までどおり `maturin develop` で入れます。
+- 入れたあとは `PYTHONPATH=python` が要りません（テストは今までどおり、自分で `PYTHONPATH` を付けて動かします）。
 
 > `.venv/` は `.gitignore` に入っています（M5.1）。それでも、仮想環境はリポジトリの外に作ることを勧めます。
 
