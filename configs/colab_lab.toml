@@ -15,7 +15,7 @@ val_path = "/content/drive/MyDrive/<検証データのフォルダ>/<検証用>.
 cache_dir = "/content/shk_cache"
 max_cached = 3
 shuffle_buffer = 20000000
-num_threads = 11
+num_threads = 0   # 0 なら自動（論理コア数 − 1）
 
 [model]
 # 例：raypair0_128x2-16-16（今の RayPair）、halfkp_256x2-32-32_f（やねうら王の標準）、halfkahm2_512x2-16-32_f
@@ -48,4 +48,5 @@ progress_every_sec = 30.0
 log_every_steps = 100
 
 [output]
+# 空（out_dir = ""）にすると、この設定ファイルのあるフォルダに出力する
 out_dir = "/content/drive/MyDrive/<出力のフォルダ>/lab/halfkp_256x2-32-32_f"

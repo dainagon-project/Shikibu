@@ -1,0 +1,26 @@
+# Python 側（python/shikibu）を pip で入れるための設定。
+#   pip install -e .          # 学習器を入れる（PYTHONPATH=python が要らなくなる）
+#   pip install -e ".[dev]"   # テストと、Rust の拡張のビルドに要るものも入れる
+# Rust の拡張（shikibu_feat）は、今までどおり maturin で別に入れる：
+#   maturin develop --release -m crates/shk_feat/Cargo.toml
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shikibu"
+version = "0.1.0"
+description = "Nuenagon の評価関数（RayPair・HalfK 系・SFNN）と DL を学習するプログラム"
+requires-python = ">=3.11"
+# torch は、すでに入っているもの（Colab の CUDA 版など）をそのまま使う。版は固定しない
+dependencies = ["numpy", "torch"]
+
+[project.optional-dependencies]
+dev = ["pytest", "cshogi", "maturin"]
+
+[project.scripts]
+shikibu = "shikibu.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["shikibu"]
