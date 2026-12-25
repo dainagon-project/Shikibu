@@ -10,6 +10,7 @@
     loss = CE(p, move; label_smoothing) + value_loss_scale × (λ × CE(value_logits, hl_gauss(勝率)) + (1 − λ) × BCE(result_logit, result))
 - 出力（out_dir）：checkpoint.pt・log.jsonl・status.json・train.lock。log の各行は "type" と "kind" に同じ値を持つ。
 """
+import functools
 import glob
 import os
 import random
@@ -30,7 +31,7 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
-                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint)
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader)
 from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
@@ -487,15 +488,17 @@ class DLTrainer:
         self.pos_since_log = 0
         self.pos_since_print = 0
         self.wait_sec = 0.0  # 直前の train 行からの、ローダーを待った秒数
-        self.loaders = [None] * len(self.sources)
-        self.bad_closed = 0
+        self.readers = [None] * len(self.sources)
         self.bad_records = self.bad_base
         self.bad_announced = False
         self.cache_seen = [0] * len(self.sources)
         self._write_start()
-        for i in range(len(self.sources)):
-            self._open_loader(i, self.states[i]["loader_state"], self.states[i]["epoch"], self.states[i]["perm"])
-        self.loader_states = [dict(ld.state()) for ld in self.loaders]
+        for i, src in enumerate(self.sources):
+            st = self.states[i]
+            self.readers[i] = EpochReader(
+                src["paths"], functools.partial(self._make_loader, i), functools.partial(self._seed, i),
+                epoch=st["epoch"], perm=st["perm"], state=st["loader_state"],
+                on_open=functools.partial(self._on_open, i))
 
     def _seed(self, i, epoch):
         return self.t["seed"] + 1000 * i + epoch
@@ -607,18 +610,18 @@ class DLTrainer:
                 vals["hcpe"] = (to_tensors(hv, self.device), 600.0)
         return vals or None
 
-    def _open_loader(self, i, state, epoch, perm):
-        """組 i の読み込み。キャッシュは組ごとのフォルダ（BatchLoader は作るとき、フォルダの shk_cache_ を消すため）。"""
+    def _on_open(self, i):
+        # 新しいローダーのキャッシュの記録は 0 件から（以前は作り直しても戻さず、周回の後の記録を読み落としていた）
+        self.cache_seen[i] = 0
+
+    def _make_loader(self, i, paths, epoch, state):
+        """組 i の、周回 epoch のローダー（paths はその周回の順番）。キャッシュは組ごとのフォルダ
+        （BatchLoader は作るとき、フォルダの shk_cache_ を消すため）。周回の扱いは EpochReader。"""
         d, t, s = self.d, self.t, self.sources[i]
-        if self.loaders[i] is not None:
-            self.bad_closed += self.loaders[i].skipped()
-        self.loaders[i] = None
-        self.states[i]["epoch"], self.states[i]["perm"] = epoch, perm
         cache = os.path.join(d["cache_dir"], f"src{i}") if d["cache_dir"] else None
         if cache:
             os.makedirs(cache, exist_ok=True)
-        paths = [s["paths"][j] for j in perm]
-        self.loaders[i] = shikibu_feat.BatchLoader(
+        return shikibu_feat.BatchLoader(
             paths, self.counts[i], 0, shuffle_buffer=self.shuffles[i], seed=self._seed(i, epoch),
             num_threads=self.threads[i], cache_dir=cache, max_cached=d["max_cached"],
             resume_state=state, output="dl", fmt=s["format"], require_move=s["policy"],
@@ -629,23 +632,18 @@ class DLTrainer:
         parts = []
         t0 = time.monotonic()  # ローダーを待った時間（周回の作り直しを含む）。log の data_wait_sec
         for i, s in enumerate(self.sources):
-            b = next(self.loaders[i], None)
-            if b is None:  # この組は 1 周終わった。次の周回は、この組だけ並べ替えてから
-                epoch = self.states[i]["epoch"] + 1
-                self._open_loader(i, None, epoch, epoch_perm(len(s["paths"]), self._seed(i, epoch), epoch))
-                b = next(self.loaders[i], None)
-                if b is None:
-                    raise RuntimeError(f"組 {s['name']} の局面が1つも読めなかった")
+            b = self.readers[i].next()  # この組が 1 周終わったら、この組だけ次の周回の順番で
+            if b is None:
+                raise RuntimeError(f"組 {s['name']} の局面が1つも読めなかった")
             parts.append((i, b))
         self.wait_sec += time.monotonic() - t0
         self._log_cache_events()
         batch = self._combine(parts)
-        bad = self.bad_base + self.bad_closed + sum(ld.skipped() for ld in self.loaders)
+        bad = self.bad_base + sum(r.skipped() for r in self.readers)
         if bad > 0 and not self.bad_announced:
             print(f"壊れたレコードを飛ばしました（ここまでに {bad} 件）。学習は続けます", flush=True)
             self.bad_announced = True
-        meta = {"states": [{"epoch": self.states[i]["epoch"], "perm": self.states[i]["perm"],
-                            "loader_state": dict(self.loaders[i].state())} for i in range(len(self.sources))],
+        meta = {"states": [r.position() for r in self.readers],
                 "bad": bad, "counts": {self.names[i]: len(b["move"]) for i, b in parts}}
         x, ev = self.prefetch.send(batch)
         return x, ev, meta
@@ -668,8 +666,8 @@ class DLTrainer:
     def _log_cache_events(self):
         if not self.d["cache_dir"]:
             return
-        for i, ld in enumerate(self.loaders):
-            evs = ld.cache_events()
+        for i, r in enumerate(self.readers):
+            evs = r.loader.cache_events()
             for e in evs[self.cache_seen[i]:]:
                 msg = f"キャッシュのコピーが失敗（組 {self.names[i]}・{e['file']}・{e['attempt']} 回目）：{e['error']}"
                 print(msg, file=sys.stderr, flush=True)
@@ -786,7 +784,7 @@ class DLTrainer:
 
     def _fill_monitor(self, stop):
         """buffer_fill の間、読んだ件数（理由別）を 30 秒ごとに標準エラーと log.jsonl に出す（M11.1）。"""
-        handles = [ld.stats() for ld in self.loaders]
+        handles = [r.loader.stats() for r in self.readers]
         while not stop.wait(DRY_LOG_SEC):
             snap = [h.snapshot() for h in handles]
             msg = "; ".join(f"{n}: 読んだ {s['processed']:,}・使えた {s['kept']:,}"
@@ -860,7 +858,8 @@ class DLTrainer:
                    "elapsed_sec": time.monotonic() - self.t0,
                    "stopped_by": "max_steps" if self.step >= t["max_steps"] else "max_minutes"})
         self.log.close()
-        self.loaders = [None] * len(self.sources)
+        for r in self.readers:
+            r.close()
         self.status.progress(self.step, t["max_steps"], 0.0)
         self.status.enter("done")
 
