@@ -28,7 +28,8 @@ from shikibu.optim import CombinedOptimizer, LazyAdamRows, is_lazy_state
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
                                   apply_quick, check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
-                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything)
+                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything,
+                                  step_timing)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
@@ -455,6 +456,7 @@ class Trainer:
         self.last_log = self.t0
         self.pos_since_log = 0
         self.pos_since_print = 0
+        self.wait_sec = 0.0  # 直前の train 行からの、ローダーを待った秒数
         self._write_start()
         self.loader = None
         self.cache_seen = 0
@@ -576,7 +578,9 @@ class Trainer:
         )
 
     def _fetch(self):
-        """次のバッチを読み、device へ送り始める。読んだ位置（周回・順番・loader_state）も一緒に返す（M8）。"""
+        """次のバッチを読み、device へ送り始める。読んだ位置（周回・順番・loader_state）も一緒に返す（M8）。
+        ローダーを待った時間（周回の境目の作り直しを含む）を self.wait_sec に足す（log の data_wait_sec）。"""
+        t0 = time.monotonic()
         batch = next(self.loader, None)
         if batch is None:  # 1周終わった。次の周は seed + 周回番号 の順番で
             self.rd_epoch += 1
@@ -585,6 +589,7 @@ class Trainer:
             batch = next(self.loader, None)
             if batch is None:
                 raise RuntimeError("局面が1つも読めなかった")
+        self.wait_sec += time.monotonic() - t0
         bad = self.bad_base + self.bad_closed + self.loader.skipped()
         if bad > 0 and not self.bad_announced:
             print(f"壊れたレコードを飛ばしました（ここまでに {bad} 件）。学習は続けます", flush=True)
@@ -620,11 +625,13 @@ class Trainer:
             "bad_records": self.bad_records,
         }
         tmp = self.ckpt_path + ".tmp"
+        ts = time.monotonic()
         torch.save(state, tmp)
         os.replace(tmp, self.ckpt_path)  # 途中で切れても古い checkpoint.pt が残るように改名で置き換える
         self.last_save = time.monotonic()
         self.saved_step = self.step
-        self.log.write({"type": "save", "step": self.step, "epoch": self.epoch, "reason": reason})
+        self.log.write({"type": "save", "step": self.step, "epoch": self.epoch, "reason": reason,
+                        "seconds": round(self.last_save - ts, 3)})
         self._emit_cache()
 
     def _train_step(self, x, ev, meta):
@@ -699,6 +706,8 @@ class Trainer:
                         "ft_optimizer": t["ft_optimizer"], "fast": t["fast"]})
         self.status.enter("train", self.log)
         self.t_train0, self.step_train0 = time.monotonic(), self.step
+        # 時間の内訳は train 段階から数える（シャッフルバッファの充填は startup 行の first_batch にある）
+        self.wait_sec, self.last_log = 0.0, self.t_train0
         self.last_print, self.printed_step = self.t_train0, None
         while self.step < t["max_steps"]:
             cur, self.pending = self.pending, None
@@ -715,16 +724,20 @@ class Trainer:
                     "progress": self.step / t["max_steps"], "eta_sec": self._eta(now),
                     "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
                     "elapsed_sec": now - self.t0,
+                    **step_timing(self.wait_sec, now - self.last_log, self.device),
                 })
                 self.last_log = now
                 self.pos_since_log = 0
+                self.wait_sec = 0.0
             if self._progress_due(now):
                 self._report(now)
 
             if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
+                tv = time.monotonic()
                 val_loss, val_mse = evaluate(self.model, self.val, self.eval_scale, self.lam,
                                              device=self.device, fast=t["fast"])
-                self.log.write({"type": "val", "step": self.step, "val_loss": val_loss, "val_mse": val_mse})
+                self.log.write({"type": "val", "step": self.step, "val_loss": val_loss, "val_mse": val_mse,
+                                "seconds": round(time.monotonic() - tv, 3)})
 
             periodic = t["save_every_steps"] > 0 and self.step % t["save_every_steps"] == 0
             if periodic or time.monotonic() - self.last_save >= save_interval:
