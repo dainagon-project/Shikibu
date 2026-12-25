@@ -29,13 +29,16 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   apply_quick, check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
-                                  step_timing)
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 LIMIT = 127.0 / 64.0  # §F3.3 の Linear の重みの範囲
+# 再開に要る checkpoint の項目（欠けていれば、読む前に理由を出して止める）
+CHECKPOINT_KEYS = ("model", "optimizer", "step", "epoch", "loader_state", "eval_scale", "eval_scale_source",
+                   "lam", "network", "rng")
 BATCH_KEYS = ("stm_indices", "stm_offsets", "nstm_indices", "nstm_offsets", "score", "result", "kings")
 
 DEFAULTS = {
@@ -393,7 +396,7 @@ class Trainer:
         d, m, t, o = cfg["data"], cfg["model"], cfg["train"], cfg["output"]
         self.d, self.t = d, t
         self.out_dir = o["out_dir"]
-        self.ckpt_path = os.path.join(self.out_dir, "checkpoint.pt")
+        self.ckpt_path = checkpoint_path(self.out_dir)
         self.lam = float(t["lam"])
         self.paths = train_paths(d)
         self.saved_step = -1
@@ -403,15 +406,9 @@ class Trainer:
         self.cache_state = "off"  # 確認の結果のキャッシュ："off"・"hit"・"miss"
         self.lazy = t["ft_optimizer"] == "lazy_adam"
 
-        ck = None
-        if os.path.exists(self.ckpt_path):
-            if not resume:
-                raise FileExistsError(f"{self.ckpt_path} がある。続けるなら --resume を付ける（上書きはしない）")
-            ck = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
-            if ck["network"] != self.network or ck["lam"] != self.lam:
-                raise ValueError("checkpoint の network / lam が設定と違う")
-        elif resume:
-            print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
+        ck = open_checkpoint(self.ckpt_path, resume, required=CHECKPOINT_KEYS)
+        if ck is not None and (ck["network"] != self.network or ck["lam"] != self.lam):
+            raise ValueError("checkpoint の network / lam が設定と違う")
 
         self.device = pick_device(t["device"])
         configure_runtime(t)
@@ -624,14 +621,11 @@ class Trainer:
             "file_perm": self.perm,
             "bad_records": self.bad_records,
         }
-        tmp = self.ckpt_path + ".tmp"
-        ts = time.monotonic()
-        torch.save(state, tmp)
-        os.replace(tmp, self.ckpt_path)  # 途中で切れても古い checkpoint.pt が残るように改名で置き換える
+        sec = save_checkpoint(self.ckpt_path, state)  # 途中で切れても古い checkpoint.pt が残る
         self.last_save = time.monotonic()
         self.saved_step = self.step
         self.log.write({"type": "save", "step": self.step, "epoch": self.epoch, "reason": reason,
-                        "seconds": round(self.last_save - ts, 3)})
+                        "seconds": round(sec, 3)})
         self._emit_cache()
 
     def _train_step(self, x, ev, meta):

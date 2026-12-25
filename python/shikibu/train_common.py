@@ -96,6 +96,49 @@ def epoch_perm(n, seed, epoch):
 
 # ---------- 部品 ----------
 
+CHECKPOINT_NAME = "checkpoint.pt"
+
+
+def checkpoint_path(out_dir):
+    return os.path.join(out_dir, CHECKPOINT_NAME)
+
+
+def open_checkpoint(path, resume, required=()):
+    """再開の判断と checkpoint の読み込み（NNUE・DL 共通）。
+
+    - checkpoint があって --resume が無ければ、上書きしないために止める（FileExistsError）
+    - --resume があって checkpoint が無ければ、知らせて最初から（None を返す）
+    - 読めない・required のキーが欠けている checkpoint は、トレースバックではなく理由を出して止める（RuntimeError）
+    返り値：読んだ dict か None（最初から）。
+    """
+    if not os.path.exists(path):
+        if resume:
+            print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
+        return None
+    if not resume:
+        raise FileExistsError(f"{path} がある。続けるなら --resume を付ける（上書きはしない）")
+    try:
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as e:  # 書きかけ・壊れたファイル。種類を問わず、学習を始める前に止める
+        raise RuntimeError(f"{path} を読めない（壊れている可能性がある）: {type(e).__name__}: {e}") from e
+    if not isinstance(ck, dict):
+        raise RuntimeError(f"{path} の中身が checkpoint の形ではない")
+    missing = [k for k in required if k not in ck]
+    if missing:
+        raise RuntimeError(f"{path} に必要な項目が無い（壊れているか、別の学習器のもの）: {missing}")
+    return ck
+
+
+def save_checkpoint(path, state):
+    """checkpoint を書く。一時ファイルに書いてから改名するので、途中で切れても古い checkpoint が残る。
+    返り値：かかった秒数。"""
+    tmp = path + ".tmp"
+    t0 = time.monotonic()
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+    return time.monotonic() - t0
+
+
 def sample_scale_positions(paths, limit, seed, out_path):
     """勝敗の確認と eval_scale の推定に使う局面を取り出す（§S4）。
 
