@@ -377,9 +377,13 @@ class TrainLoop:
         return mm > 0 and time.monotonic() - self.t0 >= mm * 60.0
 
     def _save_due(self):
+        """定期の保存の時。save_every_steps・save_every_minutes とも、0 なら その決め方では保存しない
+        （以前は save_every_minutes = 0 が「毎ステップ保存」になっていた）。終わりの保存は、どちらでも行う。"""
         se = self.t.get("save_every_steps", 0) or 0
-        periodic = se > 0 and self.step % se == 0
-        return periodic or time.monotonic() - self.last_save >= self.t["save_every_minutes"] * 60.0
+        sm = float(self.t["save_every_minutes"])
+        by_steps = se > 0 and self.step % se == 0
+        by_time = sm > 0 and time.monotonic() - self.last_save >= sm * 60.0
+        return by_steps or by_time
 
     def run(self):
         t = self.t

@@ -68,7 +68,7 @@
 | `torch_threads` | 整数 | `1` | PyTorch の CPU スレッド数 | — |
 | `deterministic` | 真偽値 | `false` | `true` で決定的な計算を要求する（警告付き）。CPU・`torch_threads = 1`・`shuffle_buffer = 0` のとき、通しの学習と途中再開の結果がビット単位で一致することを確かめている | M3 テスト |
 | `save_every_steps` | 整数 | `0` | この更新回数ごとに保存する。0 なら時間だけで保存する | §S6 保存と再開 |
-| `save_every_minutes` | 実数 | `30.0` | この分数ごとに保存する。**0 にしてはいけない**（下の注意） | §S6 保存と再開 |
+| `save_every_minutes` | 実数 | `30.0` | この分数ごとに保存する。0 なら時間では保存しない（終わりと `save_every_steps` の保存だけ） | §S6 保存と再開 |
 | `max_minutes` | 実数 | `0` | 経過時間（この実行の分）がこれを超えたら、保存して正常に終わる（`end` 行の `stopped_by` が `"max_minutes"`）。0 なら無制限（DL と同じ） | — |
 | `val_every_steps` | 整数 | `0` | この更新回数ごとに検証する。0 で検証しない。`val_path` が無いと何もしない | §S6 検証 |
 | `val_at_end` | 真偽 | `true` | 学習の終わりにも検証する（終わりのステップが `val_every_steps` の倍数でないとき。`val_path` があるとき）。DL と同じ | — |
@@ -158,7 +158,7 @@
 | 設定 | 起こること | 根拠 |
 |---|---|---|
 | `log_every_steps = 0` | M5.1 で検査するようにした。0 は「train.log_every_steps は 1 以上」の設定エラーになる（旧い版は `ZeroDivisionError`） | 確かめた（テスト） |
-| `save_every_minutes = 0` | 時間による保存の条件が毎ステップ真になり、**毎ステップ保存**される（0 で「保存しない」ではない） | コードの読み（実行はしていない） |
+| `save_every_minutes = 0` | 時間では保存しない（終わりの保存と、`save_every_steps` があればその保存だけ）。以前は毎ステップ保存になっていた | `tests/test_save_minutes.py` |
 | `save_every_steps = 0` | 更新回数ごとの保存は行わない。時間による保存（`save_every_minutes`）と終了時の保存だけ | コードの読み |
 | `shuffle_buffer > 0` で再開 | 窓の中にあった局面は失われる（重複はしない） | `shk_feat` の仕様（REPORT_M2） |
 | `device = "cuda"`（GPU の経路） | 固定メモリ経由の転送と、決定的な計算の設定は、Colab の GPU でしか確かめていない。この環境（CPU のみ）では動かせない | REPORT_M3・M4 |
@@ -212,7 +212,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `channels_last` | 真偽値 | `true` | 入力と重みを channels_last の形にする |
 | `device` | 文字列 | `"auto"` | `"auto"`（CUDA があれば使う）、`"cpu"`、`"cuda"` など |
 | `seed` | 整数 | `0` | 乱数の種（重み・ファイルの並び・シャッフル） |
-| `save_every_minutes` | 実数 | `30.0` | この分数ごとに保存する。0 にしてはいけない |
+| `save_every_minutes` | 実数 | `30.0` | この分数ごとに保存する。0 なら時間では保存しない |
 | `max_minutes` | 実数 | `0` | 経過時間（この実行の分）がこれを超えたら、保存して正常に終わる（`end` 行の `stopped_by` が `"max_minutes"`）。0 なら無制限。Colab の 1 回 8 時間は `480` |
 | `save_every_steps` | 整数 | `0` | この更新回数ごとにも保存する。0 は無効（NNUE と同じ） |
 | `val_at_end` | 真偽 | `true` | 学習の終わりにも検証する（NNUE と同じ） |

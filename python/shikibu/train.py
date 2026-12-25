@@ -130,6 +130,7 @@ def validate(cfg):
     _check_min(t, "val_every_steps", 0)   # 0 は無効
     _check_min(t, "progress_every_sec", 0.0)
     _check_min(t, "max_minutes", 0.0)   # 0 は無制限
+    _check_min(t, "save_every_minutes", 0.0)  # 0 は時間では保存しない
     if not isinstance(t["val_at_end"], bool):
         raise ValueError("train.val_at_end は true か false")
     if d["check_mode"] not in ("sample", "probe", "full"):
