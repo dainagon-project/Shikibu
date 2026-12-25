@@ -32,7 +32,7 @@ Shikibu は、将棋の USI 探索エンジン **Nuenagon** が使う評価関�
 ```
 crates/shk_feat/     Rust：局面の解読、特徴抽出、ローダー、統計（Python からは shikibu_feat）
 python/shikibu/      Python：ネットワーク、学習ループ、ロック、書き出し、量子化の確認
-tools/               CLI：データ（shk_tools.py）、Colab の監視（shk_monitor.py）、正解データ（make_engine_golden.py）
+tools/               CLI：データ（shk_tools.py。python -m shikibu data と同じ）、Colab の監視（shk_monitor.py）、正解データ（make_engine_golden.py）
 configs/             学習の設定のひな形（TOML）。<…> の目印を自分の環境の値に書き換えて使う
 notebooks/           Colab のノートブック（学習・速度の確認、構造の比較）。設定セルの変数を書き換えて使う
 tests/               受け入れテスト
@@ -65,17 +65,21 @@ python -m pytest -q tests                                 # 全件が通るこ�
 
 ```
 cp configs/colab_v0.toml my_local.toml   # 書き換えてから使う。<…> が残っていると、学習器は止まる
-PYTHONPATH=python python -m shikibu.train --config my_local.toml            # 最初から
-PYTHONPATH=python python -m shikibu.train --config my_local.toml --resume   # checkpoint.pt から続ける
-PYTHONPATH=python python -m shikibu.export --checkpoint <出力フォルダ>/checkpoint.pt --out model.shk
+PYTHONPATH=python python -m shikibu train --config my_local.toml            # 最初から（NNUE も DL も同じ入口）
+PYTHONPATH=python python -m shikibu train --config my_local.toml --resume   # checkpoint.pt から続ける
+PYTHONPATH=python python -m shikibu export --checkpoint <出力フォルダ>/checkpoint.pt --out model.shk
 ```
 
 データの統計と eval_scale の推定は、次のコマンドです。
 
 ```
-python tools/shk_tools.py stats <PSV のパス>...
-python tools/shk_tools.py estimate-scale <PSV のパス>...
+PYTHONPATH=python python -m shikibu data stats <PSV のパス>...
+PYTHONPATH=python python -m shikibu data estimate-scale <PSV のパス>...
 ```
+
+入口は `python -m shikibu <コマンド>` の 1 つです（`train`・`export`・`quantsim`・`data`）。`python -m shikibu --help` で一覧が出ます。
+`train` は、設定の `model.network` が `dl_…` なら DL の学習器、それ以外は NNUE の学習器で動きます。
+従来の入口（`python -m shikibu.train`・`shikibu.train_dl`・`shikibu.export`・`shikibu.quantsim`、`python tools/shk_tools.py`）も、同じ引数でそのまま使えます。
 
 ### 構造を比べる（Colab の実験室）
 
@@ -86,8 +90,8 @@ python tools/shk_tools.py estimate-scale <PSV のパス>...
 
 ```
 PYTHONPATH=python python -c "from shikibu import lab; lab.write_config(lab.make_config('halfkp_256x2-32-32_f', train_glob='<学習データ>/*.psv', out_dir='<出力>', val_path='<検証用>.psv'), 'my_lab.toml')"
-PYTHONPATH=python python -m shikibu.train --config my_lab.toml
-PYTHONPATH=python python -m shikibu.export --checkpoint <出力>/checkpoint.pt --out nn.bin   # 標準出力に FV_SCALE と EDITION が出る
+PYTHONPATH=python python -m shikibu train --config my_lab.toml
+PYTHONPATH=python python -m shikibu export --checkpoint <出力>/checkpoint.pt --out nn.bin   # 標準出力に FV_SCALE と EDITION が出る
 ```
 
 ### DL を学習する（Colab、M11）

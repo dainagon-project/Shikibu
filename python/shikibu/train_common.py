@@ -64,6 +64,20 @@ def check_placeholders(cfg, keys=None):
                          + "; ".join(found))
 
 
+def is_dl_config(path):
+    """設定の model.network が dl_ で始まるか（大文字・小文字を問わない）。読めないときは False
+    （そのときは NNUE の学習器に任せ、そちらの検査でエラーを出す）。
+    学習の入口（python -m shikibu train・python -m shikibu.train）と、監視ツール（tools/shk_monitor.py）が
+    同じこの関数で NNUE と DL を振り分ける。"""
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+        name = raw["model"]["network"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return isinstance(name, str) and name.strip().lower().startswith("dl_")
+
+
 def eval_scale_setting(v):
     """設定の eval_scale を解釈する。"auto" なら None、数値なら float。"""
     if v == "auto":

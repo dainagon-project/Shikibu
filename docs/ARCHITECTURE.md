@@ -80,9 +80,11 @@ Python からは `shikibu_feat` という名前で呼びます（`Cargo.toml` �
 | `dl_features.py` | DL の入力（M11）：詰めた局面 → 55 チャンネル（`expand`、GPU で一括）、HL-Gauss（`hl_gauss`）、hcpe からの検証用（`from_hcpe`） |
 | `dl_networks.py` | DL のネットワーク（M11）：構造の名前の読み取り（`parse_dl`）、ブロックの登録表（`BLOCKS`・`register_block`）、`build_dl`、`describe_dl`（macs・params）、`PRESETS` |
 | `train_dl.py` | DL の学習ループ（M11）：`python -m shikibu.train_dl`。損失・検証・保存と再開・`max_minutes`。`train.py` の部品（設定の読み込みの型、ロック、`Status`、`JsonlLog`、`lr_factor`、`epoch_perm`、eval_scale の推定）を使い回す |
+| `cli.py`・`__main__.py` | 入口 `python -m shikibu <コマンド>`（`train`・`export`・`quantsim`・`data`）。引数はそのまま各モジュールの `main` に渡す。`train` は `train_common.is_dl_config` で NNUE と DL を振り分ける |
+| `data_tools.py` | データの CLI（`stats`・`estimate-scale`・`shuffle`）。`python -m shikibu data` と `tools/shk_tools.py` の中身 |
 | `__init__.py` | パッケージの説明だけ |
 
-CLI は `python -m shikibu.train`・`python -m shikibu.export`・`python -m shikibu.quantsim`・`python -m shikibu.train_dl`（DL）です（`PYTHONPATH=python` が必要）。
+入口は `python -m shikibu <コマンド>`（`train`・`export`・`quantsim`・`data`）です（`PYTHONPATH=python` が必要）。従来の `python -m shikibu.train`・`shikibu.export`・`shikibu.quantsim`・`shikibu.train_dl`（DL）も、同じ引数で使えます。`tools/shk_monitor.py` も `python -m shikibu train` で学習を起動します。
 
 ---
 
@@ -90,7 +92,7 @@ CLI は `python -m shikibu.train`・`python -m shikibu.export`・`python -m shik
 
 | パス | 中身 | 変更できるか |
 |---|---|---|
-| `tools/shk_tools.py` | データの CLI：`stats`・`estimate-scale`・`shuffle` | 変更可 |
+| `tools/shk_tools.py` | データの CLI：`stats`・`estimate-scale`・`shuffle`（中身は `python/shikibu/data_tools.py`。`python -m shikibu data` と同じ） | 変更可 |
 | `tools/shk_monitor.py` | Colab 用の監視ツール（学習を裏で起動し、進みを表示する） | 変更可 |
 | `tools/make_engine_golden.py` | エンジン用の正解データを作る CLI | 変更可 |
 | `tools/shk_speedcheck_dl.py` | DL の速さを段階ごと（読み込み・展開・学習の 1 ステップ）に測る（M11）。Colab で持ち主が測る | 変更可 |

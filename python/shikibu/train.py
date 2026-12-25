@@ -15,7 +15,6 @@ import random
 import sys
 import tempfile
 import time
-import tomllib
 
 import numpy as np
 import torch
@@ -27,7 +26,7 @@ from shikibu.lock import TrainLock
 from shikibu.optim import CombinedOptimizer, LazyAdamRows, is_lazy_state
 # 共通部品（train_common）。このモジュールの名前空間にも残る（従来の参照先を変えないため）
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
-                                  check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
+                                  check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   run_guarded, sample_scale_positions, seed_everything)
 from shikibu.train_common import load_config as _load_config
@@ -743,16 +742,8 @@ def parse_args(argv):
                        "実行中かもしれないロック（train.lock）も引き継ぐ。切断直後などに使う").parse_args(argv)
 
 
-def _is_dl_config(path):
-    """設定の model.network が dl_ で始まるか（大文字・小文字を問わない）。読めないときは False
-    （そのときは従来の処理に任せ、従来どおりのエラーを出す）。"""
-    try:
-        with open(path, "rb") as f:
-            raw = tomllib.load(f)
-        name = raw["model"]["network"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return isinstance(name, str) and name.strip().lower().startswith("dl_")
+# 従来の名前（テストと、外から呼ぶ所のため）。中身は train_common.is_dl_config
+_is_dl_config = is_dl_config
 
 
 def main(argv=None):
