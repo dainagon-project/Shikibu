@@ -73,7 +73,8 @@ DEFAULTS = {
         "min_lr_ratio": 0.0,
         "eval_scale": "auto",
         "scale_sample": 10_000_000,
-        "value_mix_lambda": 0.5,
+        "value_mix_lambda": None,  # 価値の損失の混ぜ方 λ（既定 0.5）。NNUE と同じ名前の lam でも書ける
+        "lam": None,
         "value_loss_scale": 1.5,
         "label_smoothing": 0.03,
         "grad_clip": 1.0,
@@ -83,8 +84,10 @@ DEFAULTS = {
         "device": "auto",
         "seed": 0,
         "save_every_minutes": 30.0,
+        "save_every_steps": 0,    # 0 は無効。> 0 なら、この更新回数ごとにも保存する（NNUE と同じ）
         "max_minutes": 0,
         "val_every_steps": 0,
+        "val_at_end": True,       # 学習の終わりにも検証する（M11 からの動き。NNUE も同じ既定）
         "val_positions": 100_000,
         "log_every_steps": 100,
         "progress_every_sec": 30.0,
@@ -150,8 +153,14 @@ def validate(cfg):
     if d["cache_dir"] and d["max_cached"] <= 0:
         raise ValueError("max_cached は1以上")
     eval_scale_setting(t["eval_scale"])
-    if not 0.0 <= float(t["value_mix_lambda"]) <= 1.0:
-        raise ValueError("value_mix_lambda は 0〜1")
+    # λ は NNUE と同じ名前の lam でも、従来の value_mix_lambda でも書ける。両方あって違えば止める
+    lam, vml = t["lam"], t["value_mix_lambda"]
+    if lam is not None and vml is not None and float(lam) != float(vml):
+        raise ValueError(f"train.lam（{lam}）と train.value_mix_lambda（{vml}）が違う。どちらか一方を書く")
+    v = 0.5 if lam is None and vml is None else float(lam if lam is not None else vml)
+    t["lam"] = t["value_mix_lambda"] = v
+    if not 0.0 <= v <= 1.0:
+        raise ValueError("lam（value_mix_lambda）は 0〜1")
     _check_num(t, "value_loss_scale", 0.0)
     if not 0.0 <= float(t["label_smoothing"]) < 1.0:
         raise ValueError("label_smoothing は 0 以上 1 未満")
@@ -164,6 +173,9 @@ def validate(cfg):
     _check_num(t, "log_every_steps", 1)
     _check_num(t, "save_every_minutes", 0.0)
     _check_num(t, "max_minutes", 0.0)
+    _check_num(t, "save_every_steps", 0)
+    if not isinstance(t["val_at_end"], bool):
+        raise ValueError("train.val_at_end は true か false")
     _check_num(t, "val_every_steps", 0)
     _check_num(t, "progress_every_sec", 0.0)
     if d["val_path"] and t["val_positions"] <= 0:
