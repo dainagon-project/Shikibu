@@ -42,7 +42,7 @@ val_hcpe_glob = ""
 cache_dir = ""
 max_cached = 3
 shuffle_buffer = 20000000
-num_threads = 11
+num_threads = 0   # 0 なら自動（論理コア数 − 1）
 
 [model]
 # プリセット：A（幅重視）・B（深さ重視）・X2（約 2 倍の大きさ）。名前を直接書いてもよい（例：dl_192_SHHHHT_H_HH）。
@@ -63,7 +63,7 @@ value_mix_lambda = 0.5
 value_loss_scale = 1.5
 label_smoothing = 0.03
 grad_clip = 1.0
-amp = "bf16"
+amp = "auto"      # auto：L4・A100 などは bf16、T4 は fp16、CPU は off
 compile = true
 channels_last = true
 device = "auto"
@@ -76,4 +76,5 @@ log_every_steps = 100
 progress_every_sec = 30.0
 
 [output]
+# 空（out_dir = ""）にすると、この設定ファイルのあるフォルダに出力する
 out_dir = "/content/drive/MyDrive/<出力のフォルダ>/runs/colab_dl_A"

@@ -29,7 +29,8 @@ from shikibu.lock import TrainLock
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
                                   check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
-                                  run_guarded, sample_scale_positions, seed_everything)
+                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything)
+from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
 KEYS = ("board", "hands", "check", "move", "score", "result")          # 検証と、組の混ぜ方によらない部分
@@ -39,6 +40,9 @@ OPTIMIZERS = ("adamw",)  # 今は AdamW だけ。後でオプティマイザを�
 SOURCE_KEYS = ("name", "glob", "format", "weight", "policy", "value", "result", "eval_scale")
 DL_PLACEHOLDER_KEYS = PLACEHOLDER_KEYS + [("data", "val_hcpe_glob")]
 DRY_LOG_SEC = 30.0   # buffer_fill の間、読んだ件数を出す間隔（秒）
+# お試し（--quick）の上書き：30 分・5000 ステップ。検証は 500 ステップごと（ノートブックの QUICK_TEST と同じ値）
+QUICK = {"train.max_minutes": 30, "train.total_steps": 5000, "train.max_steps": 5000,
+         "train.val_every_steps": 500, "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000}
 
 DEFAULTS = {
     "data": {
@@ -147,8 +151,8 @@ def validate(cfg):
     if not 0.0 <= float(t["label_smoothing"]) < 1.0:
         raise ValueError("label_smoothing は 0 以上 1 未満")
     _check_num(t, "grad_clip", 0.0)
-    if t["amp"] not in ("bf16", "fp16", "off"):
-        raise ValueError('train.amp は "bf16"・"fp16"・"off" のどれか')
+    if t["amp"] not in ("auto", "bf16", "fp16", "off"):
+        raise ValueError('train.amp は "auto"・"bf16"・"fp16"・"off" のどれか')
     for key in ("compile", "channels_last"):
         if not isinstance(t[key], bool):
             raise ValueError(f"train.{key} は true か false")
@@ -285,6 +289,17 @@ class DLPrefetcher:
         for t in x.values():
             t.record_stream(cur)
         return x
+
+
+def resolve_amp(amp, device):
+    """train.amp = "auto" のときの値：CUDA で bf16 が使える GPU（Ampere 以降。L4・A100 など）は "bf16"、
+    それより古い GPU（T4 など）は "fp16"（GradScaler）、CPU は "off"。"auto" 以外はそのまま返す。"""
+    if amp != "auto":
+        return amp
+    if device.type != "cuda":
+        return "off"
+    # is_bf16_supported() は T4 でも（遅い模擬で）True を返す版があるので、計算能力の版（8 以上）で見る
+    return "bf16" if torch.cuda.get_device_capability(device)[0] >= 8 else "fp16"
 
 
 def autocast(device, amp):
@@ -425,6 +440,7 @@ class DLTrainer:
             print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
 
         self.device = pick_device(t["device"])
+        t["amp"] = resolve_amp(t["amp"], self.device)  # "auto" を GPU に合わせて決める（log の start 行に残る）
         if t["amp"] == "fp16" and self.device.type != "cuda":
             raise ValueError('train.amp = "fp16" は CUDA のときだけ使える（CPU なら "bf16" か "off"）')
         seed_everything(t["seed"])
@@ -856,6 +872,9 @@ def main(argv=None):
         check_placeholders(cfg, DL_PLACEHOLDER_KEYS)
         for src in cfg["data"]["sources"]:  # 組の glob に残った目印も止める（M11.1）
             check_placeholders({"data": {"glob": src.get("glob", "")}}, [("data", "glob")])
+        resolve_auto(cfg, args.config)  # out_dir を省いたら設定ファイルのフォルダ、num_threads = 0 なら自動
+        if args.quick:
+            apply_quick(cfg, QUICK)
         validate(cfg)
         out_dir = cfg["output"]["out_dir"]
         os.makedirs(out_dir, exist_ok=True)

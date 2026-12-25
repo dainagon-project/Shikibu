@@ -20,7 +20,7 @@
 | `cache_dir` | 文字列 | `""` | 指定すると、学習用ファイルを Drive からここ（ローカル SSD）へ先読みコピーする。空ならコピーしない。**専用のフォルダにすること**（起動時と終了時に `shk_cache_` で始まるファイルを消す） | §S3.2 |
 | `max_cached` | 整数 | `3` | `cache_dir` に同時に置くファイル数の目安。実際の上限は `max_cached + 1`（読んでいる1個を含む）。`cache_dir` を使うときは1以上 | §S3.2（「3〜4個まで」） |
 | `shuffle_buffer` | 整数 | `0` | 読み込み時のシャッフル窓の局面数。0 でシャッフルなし。1局面 40 バイトなので、メモリは約 `shuffle_buffer × 40` バイト（2,000万なら約 800MB） | §S3.2 |
-| `num_threads` | 整数 | `1` | 特徴抽出を行うスレッド数（作業係）。1以上 | §S9 |
+| `num_threads` | 整数 | `1` | 特徴抽出を行うスレッド数（作業係）。`0` なら自動（論理コア数 − 1、最低 1） | §S9 |
 | `check_mode` | 文字列 | `"sample"` | 開始前の勝敗の確認に使う局面。`"sample"`（従来。`scale_sample` 以下の抜き出し）・`"probe"`（各ファイルの先頭・中央・末尾から `probe_records` 件ずつ。ファイルの大きさを先に検査する）・`"full"`（**全件**を読む。時間は全データに比例。数時間かかりうる）。M9 | M9（§S4） |
 | `probe_records` | 整数 | `3000` | `check_mode = "probe"` のとき、1 ファイルから読む局面数（3 ブロックに分ける）。3 以上 | M9 |
 | `check_cache` | 真偽値 | `false` | `true` なら、勝敗の確認と eval_scale の推定の結果を、データのフォルダの `shikibu_check_cache.json` に保存し、同じデータ（ファイルの名前・大きさ・更新時刻）と同じ確認の設定なら、次回から読むだけにする。変わったら作り直す。書けなくても学習は続ける | M9 |
@@ -101,7 +101,7 @@
 
 | キー | 型 | 既定値 | 意味 |
 |---|---|---|---|
-| `out_dir` | 文字列 | 未指定（空） | **必須**。出力フォルダ。無ければ作る。中に `checkpoint.pt`・`log.jsonl`・`status.json` を書く |
+| `out_dir` | 文字列 | 未指定（空） | 出力フォルダ。無ければ作る。中に `checkpoint.pt`・`log.jsonl`・`status.json` を書く。空なら、設定ファイルのあるフォルダ |
 
 - `checkpoint.pt` があるのに `--resume` を付けないと、上書きせずに `FileExistsError`（「続けるなら --resume を付ける」）になり、終了コード 1 で止まります。
 - `--resume` を付けて `checkpoint.pt` が無いときは、警告を出して最初から学習します。
@@ -179,7 +179,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `cache_dir` | 文字列 | `""` | `train.py` と同じ（ローカルへの先読み）。空なら使わない |
 | `max_cached` | 整数 | `3` | `cache_dir` に同時に置くファイル数の上限（1 以上） |
 | `shuffle_buffer` | 整数 | `0` | 学習中のシャッフル窓（局面数）。0 なら使わない |
-| `num_threads` | 整数 | `1` | 作業係の数（詰めた局面の作成）。Colab は論理コア数 − 1 程度 |
+| `num_threads` | 整数 | `1` | 作業係の数（詰めた局面の作成）。`0` なら自動（論理コア数 − 1、最低 1） |
 
 ### [model]
 
@@ -205,7 +205,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `value_loss_scale` | 実数 | `1.5` | 価値の損失全体の倍率 |
 | `label_smoothing` | 実数 | `0.03` | 方策の交差エントロピーのラベル平滑化（0 以上 1 未満） |
 | `grad_clip` | 実数 | `1.0` | 勾配のノルムの上限（`clip_grad_norm_`） |
-| `amp` | 文字列 | `"bf16"` | `"bf16"`（CPU・CUDA）、`"fp16"`（CUDA のみ。`GradScaler` を使い、状態を checkpoint に保存）、`"off"` |
+| `amp` | 文字列 | `"bf16"` | `"auto"`（Ampere 以降の CUDA（L4・A100 など）は `"bf16"`、それより古い CUDA（T4 など）は `"fp16"`、CPU は `"off"`）、`"bf16"`（CPU・CUDA）、`"fp16"`（CUDA のみ。`GradScaler` を使い、状態を checkpoint に保存）、`"off"` |
 | `compile` | 真偽値 | `true` | `torch.compile(model)` で学習する。checkpoint にはコンパイル前の重みを保存する |
 | `channels_last` | 真偽値 | `true` | 入力と重みを channels_last の形にする |
 | `device` | 文字列 | `"auto"` | `"auto"`（CUDA があれば使う）、`"cpu"`、`"cuda"` など |
@@ -221,7 +221,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 
 | キー | 型 | 既定値 | 意味 |
 |---|---|---|---|
-| `out_dir` | 文字列 | 必須 | 出力フォルダ（`checkpoint.pt`・`log.jsonl`・`status.json`・`train.lock`） |
+| `out_dir` | 文字列 | 未指定（空） | 出力フォルダ（`checkpoint.pt`・`log.jsonl`・`status.json`・`train.lock`）。空なら、設定ファイルのあるフォルダ |
 
 ### 損失（設定との対応）
 
@@ -299,3 +299,12 @@ eval_scale = "auto"
 - 組ごとに `cache_dir/src<番号>` のフォルダを使います（`BatchLoader` は作るとき、フォルダの `shk_cache_` のファイルを消すため、組どうしで共有しない）。
 - コピーが失敗したときは、理由と回数を標準エラーと `log.jsonl`（`kind = "cache_event"`）に出して、最大 3 回までやり直します。
 - DL のひな形の既定は `cache_dir = ""`（Drive から直接読む）。大きいデータを `cache_dir` で読むと、1 ファイルのコピーが終わるまで読み始められないので、待ち時間が長くなります。
+
+
+## 自動の値とお試し（`--quick`）
+
+- 自動の値（`num_threads = 0`・`out_dir` を空・DL の `amp = "auto"`）は、学習を始めるときに実際の値に置き換えます。置き換えた後の値が `log.jsonl` の `start` 行と `checkpoint.pt` の `config` に残ります。
+- 設定ファイルを出力フォルダに置いて `out_dir` を空にすると、設定ファイルの場所だけで学習の場所が決まります（Colab で設定ファイルのパスだけを指定する使い方）。
+- `python -m shikibu train --config X --quick` は、設定ファイルを書き換えずに、短い学習で動くことを確かめます。出力は `<out_dir>/quick` に分けるので、本番の `checkpoint.pt` には触りません。
+  - NNUE：`max_steps`・`total_steps` = 2000、`val_every_steps` = 500、`val_positions` = 20,000、`shuffle_buffer` は 100 万以下、`shuffle_warm` = 0
+  - DL：`max_minutes` = 30、`max_steps`・`total_steps` = 5000、`val_every_steps` = 500、`val_positions` = 20,000、`shuffle_buffer` は 100 万以下（ノートブックの `QUICK_TEST` と同じ値）
