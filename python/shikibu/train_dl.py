@@ -29,7 +29,8 @@ from shikibu.lock import TrainLock
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
                                   check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
-                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything)
+                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything,
+                                  step_timing)
 from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
@@ -488,6 +489,7 @@ class DLTrainer:
         self.last_log = self.t0
         self.pos_since_log = 0
         self.pos_since_print = 0
+        self.wait_sec = 0.0  # 直前の train 行からの、ローダーを待った秒数
         self.loaders = [None] * len(self.sources)
         self.bad_closed = 0
         self.bad_records = self.bad_base
@@ -628,6 +630,7 @@ class DLTrainer:
     def _fetch(self):
         """各組から 1 バッチずつ読み、1 つにまとめて device へ送り始める。組ごとの情報（マスク）も付ける。"""
         parts = []
+        t0 = time.monotonic()  # ローダーを待った時間（周回の作り直しを含む）。log の data_wait_sec
         for i, s in enumerate(self.sources):
             b = next(self.loaders[i], None)
             if b is None:  # この組は 1 周終わった。次の周回は、この組だけ並べ替えてから
@@ -637,6 +640,7 @@ class DLTrainer:
                 if b is None:
                     raise RuntimeError(f"組 {s['name']} の局面が1つも読めなかった")
             parts.append((i, b))
+        self.wait_sec += time.monotonic() - t0
         self._log_cache_events()
         batch = self._combine(parts)
         bad = self.bad_base + self.bad_closed + sum(ld.skipped() for ld in self.loaders)
@@ -712,11 +716,13 @@ class DLTrainer:
             "bad_records": self.bad_records,
         }
         tmp = self.ckpt_path + ".tmp"
+        ts = time.monotonic()
         torch.save(state, tmp)
         os.replace(tmp, self.ckpt_path)
         self.last_save = time.monotonic()
         self.saved_step = self.step
-        self._log({"kind": "save", "step": self.step, "epoch": self.states[0]["epoch"], "reason": reason})
+        self._log({"kind": "save", "step": self.step, "epoch": self.states[0]["epoch"], "reason": reason,
+                   "seconds": round(self.last_save - ts, 3)})
 
     def _train_step(self, x, ev, meta):
         x = self.prefetch.ready(x, ev)
@@ -798,8 +804,10 @@ class DLTrainer:
     def _validate(self):
         for source, (val, scale) in self.val.items():
             s = self.eval_scale if scale is None else scale
+            tv = time.monotonic()
             r = evaluate(self.model, val, s, self.device, self.t["amp"], self.t["channels_last"])
-            self._log({"kind": "val", "step": self.step, "source": source, **r})
+            self._log({"kind": "val", "step": self.step, "source": source, **r,
+                       "seconds": round(time.monotonic() - tv, 3)})
 
     def run(self):
         t = self.t
@@ -819,6 +827,8 @@ class DLTrainer:
                    "optimizer": t["optimizer"]})
         self.status.enter("train", self.log)
         self.t_train0, self.step_train0 = time.monotonic(), self.step
+        # 時間の内訳は train 段階から数える（シャッフルバッファの充填は startup 行の first_batch にある）
+        self.wait_sec, self.last_log = 0.0, self.t_train0
         self.last_print, self.printed_step = self.t_train0, None
         while self.step < t["max_steps"] and not self._time_up():
             cur, self.pending = self.pending, None
@@ -835,9 +845,11 @@ class DLTrainer:
                     "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
                     "elapsed_sec": now - self.t0,
                     "sources": self._per_source_row(),
+                    **step_timing(self.wait_sec, now - self.last_log, self.device),
                 })
                 self.last_log = now
                 self.pos_since_log = 0
+                self.wait_sec = 0.0
             if now - self.last_print >= float(t["progress_every_sec"]):
                 self._report(now)
             if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:

@@ -161,6 +161,20 @@ def lr_factor(step, warmup_steps, total_steps, min_lr_ratio):
     return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * p))
 
 
+def step_timing(wait_sec, interval_sec, device):
+    """train 行に足す、時間の内訳（どこが律速かの目安）。
+
+    data_wait_sec：直前の train 行から、学習の主スレッドがローダー（次のバッチ）を待った秒数
+    data_wait_frac：その割合（0〜1）。大きいほど、GPU（または CPU の計算）がデータを待っている。小さければ計算が律速
+    gpu_mem_gb：CUDA のとき、これまでの GPU メモリの最大の使用量（GB）
+    """
+    row = {"data_wait_sec": round(wait_sec, 4),
+           "data_wait_frac": round(min(1.0, wait_sec / interval_sec), 4) if interval_sec > 0 else None}
+    if device.type == "cuda":
+        row["gpu_mem_gb"] = round(torch.cuda.max_memory_allocated(device) / 1e9, 3)
+    return row
+
+
 def fmt_sec(s):
     """残り秒数を「1時間02分」「2分05秒」の形にする。不明なら「--」。"""
     if s is None:

@@ -216,6 +216,12 @@ def render(config_path, fig_path=None, quick=False):
     ]
     if st["trains"]:
         lines.append(f"直近の損失：{st['trains'][-1]['loss']:.4f}   学習率：{st['trains'][-1].get('lr', 0):.2e}")
+        tr = st["trains"][-1]
+        if tr.get("data_wait_frac") is not None:
+            w = tr["data_wait_frac"]
+            why = "読み込みが律速" if w >= 0.2 else "計算が律速"
+            mem = f"   GPU メモリ（最大）：{tr['gpu_mem_gb']:.1f} GB" if tr.get("gpu_mem_gb") is not None else ""
+            lines.append(f"データ待ち：{100 * w:.0f}%（{why}の見込み）{mem}")
     if st["vals"]:
         v = st["vals"][-1]
         if "val_loss" in v:
