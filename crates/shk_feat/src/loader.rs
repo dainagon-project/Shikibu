@@ -204,6 +204,8 @@ pub(crate) fn features_of<I: Idx>(raw: &[u8], version: u8) -> Result<(Features<I
         kings: Vec::with_capacity(2 * n),
     };
     let mut buf: Vec<u32> = Vec::with_capacity(per_pos);
+    // 局面の駒の一覧（RayPair の版だけ。両視点で使い回す）
+    let with_pieces = feature::uses_pieces(version);
     let mut skipped = 0u64;
     for rec in raw.chunks_exact(REC) {
         let (pos, score, _, _, result) = match position::decode_psv(rec) {
@@ -220,12 +222,12 @@ pub(crate) fn features_of<I: Idx>(raw: &[u8], version: u8) -> Result<(Features<I
         let stm = pos.stm;
         let nstm = 1 - stm;
         // 局面の駒の一覧は両視点で使い回す
-        let pieces = raypair::Pieces::new(&pos);
+        let pieces = with_pieces.then(|| raypair::Pieces::new(&pos));
         f.stm_off.push(I::from_usize(f.stm_idx.len()));
-        feature::side_features(&pos, &pieces, stm, version, &mut buf)?;
+        feature::side_features(&pos, pieces.as_ref(), stm, version, &mut buf)?;
         f.stm_idx.extend(buf.iter().map(|&i| I::from_usize(i as usize)));
         f.nstm_off.push(I::from_usize(f.nstm_idx.len()));
-        feature::side_features(&pos, &pieces, nstm, version, &mut buf)?;
+        feature::side_features(&pos, pieces.as_ref(), nstm, version, &mut buf)?;
         f.nstm_idx.extend(buf.iter().map(|&i| I::from_usize(i as usize)));
         f.score.push(score as f32);
         f.result.push((result as f32 + 1.0) * 0.5);
