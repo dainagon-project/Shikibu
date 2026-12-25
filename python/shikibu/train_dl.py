@@ -30,7 +30,7 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
-                                  step_timing)
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint)
 from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
@@ -41,6 +41,8 @@ OPTIMIZERS = ("adamw",)  # 今は AdamW だけ。後でオプティマイザを�
 SOURCE_KEYS = ("name", "glob", "format", "weight", "policy", "value", "result", "eval_scale")
 DL_PLACEHOLDER_KEYS = PLACEHOLDER_KEYS + [("data", "val_hcpe_glob")]
 DRY_LOG_SEC = 30.0   # buffer_fill の間、読んだ件数を出す間隔（秒）
+# 再開に要る checkpoint の項目（M11 の checkpoint にもあるもの。欠けていれば、読む前に理由を出して止める）
+CHECKPOINT_KEYS = ("model", "optimizer", "step", "network", "rng")
 # お試し（--quick）の上書き：30 分・5000 ステップ。検証は 500 ステップごと（ノートブックの QUICK_TEST と同じ値）
 QUICK = {"train.max_minutes": 30, "train.total_steps": 5000, "train.max_steps": 5000,
          "train.val_every_steps": 500, "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000}
@@ -413,7 +415,7 @@ class DLTrainer:
         d, m, t, o = cfg["data"], cfg["model"], cfg["train"], cfg["output"]
         self.d, self.t = d, t
         self.out_dir = o["out_dir"]
-        self.ckpt_path = os.path.join(self.out_dir, "checkpoint.pt")
+        self.ckpt_path = checkpoint_path(self.out_dir)
         self.network = dl_networks.parse_dl(m["network"])["canonical"]
         self.lam = float(t["value_mix_lambda"])
         self.vls = float(t["value_loss_scale"])
@@ -428,17 +430,12 @@ class DLTrainer:
         self.shuffles = [int(d["shuffle_buffer"] * s["weight"] / sum(x["weight"] for x in self.sources))
                          for s in self.sources]
 
-        ck = None
-        if os.path.exists(self.ckpt_path):
-            if not resume:
-                raise FileExistsError(f"{self.ckpt_path} がある。続けるなら --resume を付ける（上書きはしない）")
-            ck = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
+        ck = open_checkpoint(self.ckpt_path, resume, required=CHECKPOINT_KEYS)
+        if ck is not None:
             if ck["network"] != self.network or ck.get("optimizer_name") != t["optimizer"]:
                 raise ValueError("checkpoint の network・optimizer が設定と違う")
             if "source_names" in ck and ck["source_names"] != self.names:
                 raise ValueError(f"checkpoint の組（{ck['source_names']}）が設定（{self.names}）と違う")
-        elif resume:
-            print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
 
         self.device = pick_device(t["device"])
         t["amp"] = resolve_amp(t["amp"], self.device)  # "auto" を GPU に合わせて決める（log の start 行に残る）
@@ -715,14 +712,11 @@ class DLTrainer:
             "file_perm": self.states[0]["perm"],
             "bad_records": self.bad_records,
         }
-        tmp = self.ckpt_path + ".tmp"
-        ts = time.monotonic()
-        torch.save(state, tmp)
-        os.replace(tmp, self.ckpt_path)
+        sec = save_checkpoint(self.ckpt_path, state)
         self.last_save = time.monotonic()
         self.saved_step = self.step
         self._log({"kind": "save", "step": self.step, "epoch": self.states[0]["epoch"], "reason": reason,
-                   "seconds": round(self.last_save - ts, 3)})
+                   "seconds": round(sec, 3)})
 
     def _train_step(self, x, ev, meta):
         x = self.prefetch.ready(x, ev)

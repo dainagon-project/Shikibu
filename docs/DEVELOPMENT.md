@@ -190,7 +190,7 @@ python perf/perf_check.py --profile colab                        # Colab 本番�
 |---|---|---|
 | ~~`train.py` の `log_every_steps`~~ | **M5.1 で解決**：1 以上を検査する（0 は設定エラー） | — |
 | `train.py` の `save_every_minutes` | 0 だと、毎ステップ保存になる（0 で「保存しない」ではない） | コードの読み（実行はしていない） |
-| `train.py` の `main()` | `ValueError`・`RuntimeError`・`FileExistsError` しか捕まえない。壊れた checkpoint による `KeyError` などは、トレースバックで止まる | コードの読み |
+| ~~`train.py` の `main()`~~ | **解決**：checkpoint は `train_common.open_checkpoint` で読み、読めないものや項目の欠けたものは「エラー:」の 1 行で止まる（NNUE・DL とも） | — |
 | `train.py` の再開 | 再開すると、`eval_scale` の設定は無視され、勝敗欠損の判定もやり直さない。ファイル数が同じで中身の違う `train_glob` は見つからない | コードの読み |
 | ~~`tools/shk_tools.py` の `shuffle`~~ | **M5.1 で解決**：出力先が空でないときは「エラー:」の1行で終わる | — |
 | `tools/shk_monitor.py` | `STDOUT` と既定の `REPO` が `/content`（Colab 専用）。二重起動は M5.1 のロックで断られ、表示に理由が出る | コードの読み |
