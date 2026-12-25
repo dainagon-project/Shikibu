@@ -45,9 +45,9 @@ def start(config_path, repo=REPO, force=False):
         return
     cfg = _cfg(config_path)
     ck = os.path.join(_out_dir(cfg), "checkpoint.pt")
-    # DL（model.network が dl_ で始まる）は shikibu.train_dl、それ以外は従来の shikibu.train（M11）
-    module = "shikibu.train_dl" if str(cfg["model"]["network"]).startswith("dl_") else "shikibu.train"
-    cmd = [sys.executable, "-u", "-m", module, "--config", config_path]
+    # 入口は 1 つ（python -m shikibu train）。NNUE と DL は学習器の側で、設定の model.network を見て振り分ける
+    # （大文字・小文字を問わない。train_common.is_dl_config）
+    cmd = [sys.executable, "-u", "-m", "shikibu", "train", "--config", config_path]
     if os.path.exists(ck):
         cmd.append("--resume")
     if force:
