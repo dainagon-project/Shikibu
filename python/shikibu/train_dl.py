@@ -31,7 +31,8 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
-                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader)
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
+                                  TrainLoop)
 from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
@@ -409,7 +410,7 @@ def estimate_scale_from_samples(score, result):
 
 # ---------- 学習 ----------
 
-class DLTrainer:
+class DLTrainer(TrainLoop):
     def __init__(self, cfg, resume, status):
         self.cfg = cfg
         self.status = status
@@ -767,21 +768,6 @@ class DLTrainer:
             }
         return out
 
-    def _time_up(self):
-        mm = float(self.t["max_minutes"])
-        return mm > 0 and time.monotonic() - self.t0 >= mm * 60.0
-
-    def _report(self, now):
-        t = self.t
-        done = self.step - self.step_train0
-        eta = max(0.0, (t["max_steps"] - self.step) * (now - self.t_train0) / done) if done > 0 else None
-        pps = self.pos_since_print / max(now - self.last_print, 1e-9)
-        pct = 100.0 * self.step / t["max_steps"]
-        print(f"[{pct:5.1f}%] step {self.step:,} / {t['max_steps']:,}  残り {fmt_sec(eta)}  {pps / 1e4:.1f}万局面/秒",
-              flush=True)
-        self.status.progress(self.step, t["max_steps"], eta)
-        self.last_print, self.pos_since_print, self.printed_step = now, 0, self.step
-
     def _fill_monitor(self, stop):
         """buffer_fill の間、読んだ件数（理由別）を 30 秒ごとに標準エラーと log.jsonl に出す（M11.1）。"""
         handles = [r.loader.stats() for r in self.readers]
@@ -801,67 +787,43 @@ class DLTrainer:
             self._log({"kind": "val", "step": self.step, "source": source, **r,
                        "seconds": round(time.monotonic() - tv, 3)})
 
-    def run(self):
-        t = self.t
-        save_interval = t["save_every_minutes"] * 60.0
+    # ---- 回す枠（train_common.TrainLoop）に渡す部分 ----
+
+    FINAL_VALIDATE = True  # 学習の終わりにも検証する（M11）
+
+    @property
+    def cur_epoch(self):
+        return self.states[0]["epoch"]
+
+    def _emit(self, rec):
+        """1 行を書く。"type" と "kind" は同じ値（shk_monitor と受け入れテストのため）。"""
+        self.log.write({**rec, "kind": rec["type"]})
+
+    def _first_fetch(self):
         if self.d["shuffle_buffer"] > 0:
             self.status.enter("buffer_fill", self.log)
         stop = threading.Event()
         mon = threading.Thread(target=self._fill_monitor, args=(stop,), daemon=True)
         mon.start()
         try:
-            self.pending = self._fetch()
+            return self._fetch()
         finally:
             stop.set()
             mon.join(timeout=1.0)
-        self._log({"kind": "startup", "seconds": {k: round(v, 3) for k, v in self.timing.items()},
-                   "amp": t["amp"], "compile": t["compile"], "channels_last": t["channels_last"],
-                   "optimizer": t["optimizer"]})
-        self.status.enter("train", self.log)
-        self.t_train0, self.step_train0 = time.monotonic(), self.step
-        # 時間の内訳は train 段階から数える（シャッフルバッファの充填は startup 行の first_batch にある）
-        self.wait_sec, self.last_log = 0.0, self.t_train0
-        self.last_print, self.printed_step = self.t_train0, None
-        while self.step < t["max_steps"] and not self._time_up():
-            cur, self.pending = self.pending, None
-            if self.step + 1 < t["max_steps"]:
-                self.pending = self._fetch()
-            loss, loss_p, loss_v, loss_r, lr = self._train_step(*cur)
-            now = time.monotonic()
-            if self.step % t["log_every_steps"] == 0:
-                self._log({
-                    "kind": "train", "step": self.step, "epoch": self.states[0]["epoch"],
-                    "loss": float(loss.item()), "loss_p": float(loss_p.item()), "loss_v": float(loss_v.item()),
-                    "loss_r": float(loss_r.item()), "lr": lr, "bad_records": self.bad_records,
-                    "progress": self.step / t["max_steps"],
-                    "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
-                    "elapsed_sec": now - self.t0,
-                    "sources": self._per_source_row(),
-                    **step_timing(self.wait_sec, now - self.last_log, self.device),
-                })
-                self.last_log = now
-                self.pos_since_log = 0
-                self.wait_sec = 0.0
-            if now - self.last_print >= float(t["progress_every_sec"]):
-                self._report(now)
-            if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
-                self._validate()
-            if time.monotonic() - self.last_save >= save_interval:
-                self.save("periodic")
-        if self.printed_step != self.step:
-            self._report(time.monotonic())
-        if self.val is not None and (t["val_every_steps"] == 0 or self.step % t["val_every_steps"] != 0):
-            self._validate()
-        if self.saved_step != self.step:
-            self.save("final")
-        self._log({"kind": "end", "step": self.step, "epoch": self.states[0]["epoch"],
-                   "elapsed_sec": time.monotonic() - self.t0,
-                   "stopped_by": "max_steps" if self.step >= t["max_steps"] else "max_minutes"})
-        self.log.close()
+
+    def _startup_fields(self):
+        t = self.t
+        return {"amp": t["amp"], "compile": t["compile"], "channels_last": t["channels_last"],
+                "optimizer": t["optimizer"]}
+
+    def _train_fields(self, out):
+        loss, loss_p, loss_v, loss_r, lr = out
+        return {"loss": float(loss.item()), "loss_p": float(loss_p.item()), "loss_v": float(loss_v.item()),
+                "loss_r": float(loss_r.item()), "lr": lr, "sources": self._per_source_row()}
+
+    def _close_readers(self):
         for r in self.readers:
             r.close()
-        self.status.progress(self.step, t["max_steps"], 0.0)
-        self.status.enter("done")
 
 
 def parse_args(argv):
