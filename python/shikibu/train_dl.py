@@ -10,6 +10,7 @@
     loss = CE(p, move; label_smoothing) + value_loss_scale × (λ × CE(value_logits, hl_gauss(勝率)) + (1 − λ) × BCE(result_logit, result))
 - 出力（out_dir）：checkpoint.pt・log.jsonl・status.json・train.lock。log の各行は "type" と "kind" に同じ値を持つ。
 """
+import functools
 import glob
 import os
 import random
@@ -29,7 +30,10 @@ from shikibu.lock import TrainLock
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
                                   check_placeholders, epoch_perm, eval_scale_setting, fmt_sec,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
-                                  run_guarded, sample_scale_positions, seed_everything)
+                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything,
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
+                                  TrainLoop)
+from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
 KEYS = ("board", "hands", "check", "move", "score", "result")          # 検証と、組の混ぜ方によらない部分
@@ -39,6 +43,11 @@ OPTIMIZERS = ("adamw",)  # 今は AdamW だけ。後でオプティマイザを�
 SOURCE_KEYS = ("name", "glob", "format", "weight", "policy", "value", "result", "eval_scale")
 DL_PLACEHOLDER_KEYS = PLACEHOLDER_KEYS + [("data", "val_hcpe_glob")]
 DRY_LOG_SEC = 30.0   # buffer_fill の間、読んだ件数を出す間隔（秒）
+# 再開に要る checkpoint の項目（M11 の checkpoint にもあるもの。欠けていれば、読む前に理由を出して止める）
+CHECKPOINT_KEYS = ("model", "optimizer", "step", "network", "rng")
+# お試し（--quick）の上書き：30 分・5000 ステップ。検証は 500 ステップごと（ノートブックの QUICK_TEST と同じ値）
+QUICK = {"train.max_minutes": 30, "train.total_steps": 5000, "train.max_steps": 5000,
+         "train.val_every_steps": 500, "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000}
 
 DEFAULTS = {
     "data": {
@@ -64,7 +73,8 @@ DEFAULTS = {
         "min_lr_ratio": 0.0,
         "eval_scale": "auto",
         "scale_sample": 10_000_000,
-        "value_mix_lambda": 0.5,
+        "value_mix_lambda": None,  # 価値の損失の混ぜ方 λ（既定 0.5）。NNUE と同じ名前の lam でも書ける
+        "lam": None,
         "value_loss_scale": 1.5,
         "label_smoothing": 0.03,
         "grad_clip": 1.0,
@@ -74,8 +84,10 @@ DEFAULTS = {
         "device": "auto",
         "seed": 0,
         "save_every_minutes": 30.0,
+        "save_every_steps": 0,    # 0 は無効。> 0 なら、この更新回数ごとにも保存する（NNUE と同じ）
         "max_minutes": 0,
         "val_every_steps": 0,
+        "val_at_end": True,       # 学習の終わりにも検証する（M11 からの動き。NNUE も同じ既定）
         "val_positions": 100_000,
         "log_every_steps": 100,
         "progress_every_sec": 30.0,
@@ -141,20 +153,29 @@ def validate(cfg):
     if d["cache_dir"] and d["max_cached"] <= 0:
         raise ValueError("max_cached は1以上")
     eval_scale_setting(t["eval_scale"])
-    if not 0.0 <= float(t["value_mix_lambda"]) <= 1.0:
-        raise ValueError("value_mix_lambda は 0〜1")
+    # λ は NNUE と同じ名前の lam でも、従来の value_mix_lambda でも書ける。両方あって違えば止める
+    lam, vml = t["lam"], t["value_mix_lambda"]
+    if lam is not None and vml is not None and float(lam) != float(vml):
+        raise ValueError(f"train.lam（{lam}）と train.value_mix_lambda（{vml}）が違う。どちらか一方を書く")
+    v = 0.5 if lam is None and vml is None else float(lam if lam is not None else vml)
+    t["lam"] = t["value_mix_lambda"] = v
+    if not 0.0 <= v <= 1.0:
+        raise ValueError("lam（value_mix_lambda）は 0〜1")
     _check_num(t, "value_loss_scale", 0.0)
     if not 0.0 <= float(t["label_smoothing"]) < 1.0:
         raise ValueError("label_smoothing は 0 以上 1 未満")
     _check_num(t, "grad_clip", 0.0)
-    if t["amp"] not in ("bf16", "fp16", "off"):
-        raise ValueError('train.amp は "bf16"・"fp16"・"off" のどれか')
+    if t["amp"] not in ("auto", "bf16", "fp16", "off"):
+        raise ValueError('train.amp は "auto"・"bf16"・"fp16"・"off" のどれか')
     for key in ("compile", "channels_last"):
         if not isinstance(t[key], bool):
             raise ValueError(f"train.{key} は true か false")
     _check_num(t, "log_every_steps", 1)
     _check_num(t, "save_every_minutes", 0.0)
     _check_num(t, "max_minutes", 0.0)
+    _check_num(t, "save_every_steps", 0)
+    if not isinstance(t["val_at_end"], bool):
+        raise ValueError("train.val_at_end は true か false")
     _check_num(t, "val_every_steps", 0)
     _check_num(t, "progress_every_sec", 0.0)
     if d["val_path"] and t["val_positions"] <= 0:
@@ -287,6 +308,17 @@ class DLPrefetcher:
         return x
 
 
+def resolve_amp(amp, device):
+    """train.amp = "auto" のときの値：CUDA で bf16 が使える GPU（Ampere 以降。L4・A100 など）は "bf16"、
+    それより古い GPU（T4 など）は "fp16"（GradScaler）、CPU は "off"。"auto" 以外はそのまま返す。"""
+    if amp != "auto":
+        return amp
+    if device.type != "cuda":
+        return "off"
+    # is_bf16_supported() は T4 でも（遅い模擬で）True を返す版があるので、計算能力の版（8 以上）で見る
+    return "bf16" if torch.cuda.get_device_capability(device)[0] >= 8 else "fp16"
+
+
 def autocast(device, amp):
     """amp："bf16"（CPU・CUDA）・"fp16"（CUDA のみ）・"off"。"""
     if amp == "off":
@@ -390,14 +422,14 @@ def estimate_scale_from_samples(score, result):
 
 # ---------- 学習 ----------
 
-class DLTrainer:
+class DLTrainer(TrainLoop):
     def __init__(self, cfg, resume, status):
         self.cfg = cfg
         self.status = status
         d, m, t, o = cfg["data"], cfg["model"], cfg["train"], cfg["output"]
         self.d, self.t = d, t
         self.out_dir = o["out_dir"]
-        self.ckpt_path = os.path.join(self.out_dir, "checkpoint.pt")
+        self.ckpt_path = checkpoint_path(self.out_dir)
         self.network = dl_networks.parse_dl(m["network"])["canonical"]
         self.lam = float(t["value_mix_lambda"])
         self.vls = float(t["value_loss_scale"])
@@ -412,19 +444,15 @@ class DLTrainer:
         self.shuffles = [int(d["shuffle_buffer"] * s["weight"] / sum(x["weight"] for x in self.sources))
                          for s in self.sources]
 
-        ck = None
-        if os.path.exists(self.ckpt_path):
-            if not resume:
-                raise FileExistsError(f"{self.ckpt_path} がある。続けるなら --resume を付ける（上書きはしない）")
-            ck = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
+        ck = open_checkpoint(self.ckpt_path, resume, required=CHECKPOINT_KEYS)
+        if ck is not None:
             if ck["network"] != self.network or ck.get("optimizer_name") != t["optimizer"]:
                 raise ValueError("checkpoint の network・optimizer が設定と違う")
             if "source_names" in ck and ck["source_names"] != self.names:
                 raise ValueError(f"checkpoint の組（{ck['source_names']}）が設定（{self.names}）と違う")
-        elif resume:
-            print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
 
         self.device = pick_device(t["device"])
+        t["amp"] = resolve_amp(t["amp"], self.device)  # "auto" を GPU に合わせて決める（log の start 行に残る）
         if t["amp"] == "fp16" and self.device.type != "cuda":
             raise ValueError('train.amp = "fp16" は CUDA のときだけ使える（CPU なら "bf16" か "off"）')
         seed_everything(t["seed"])
@@ -472,15 +500,18 @@ class DLTrainer:
         self.last_log = self.t0
         self.pos_since_log = 0
         self.pos_since_print = 0
-        self.loaders = [None] * len(self.sources)
-        self.bad_closed = 0
+        self.wait_sec = 0.0  # 直前の train 行からの、ローダーを待った秒数
+        self.readers = [None] * len(self.sources)
         self.bad_records = self.bad_base
         self.bad_announced = False
         self.cache_seen = [0] * len(self.sources)
         self._write_start()
-        for i in range(len(self.sources)):
-            self._open_loader(i, self.states[i]["loader_state"], self.states[i]["epoch"], self.states[i]["perm"])
-        self.loader_states = [dict(ld.state()) for ld in self.loaders]
+        for i, src in enumerate(self.sources):
+            st = self.states[i]
+            self.readers[i] = EpochReader(
+                src["paths"], functools.partial(self._make_loader, i), functools.partial(self._seed, i),
+                epoch=st["epoch"], perm=st["perm"], state=st["loader_state"],
+                on_open=functools.partial(self._on_open, i))
 
     def _seed(self, i, epoch):
         return self.t["seed"] + 1000 * i + epoch
@@ -592,18 +623,18 @@ class DLTrainer:
                 vals["hcpe"] = (to_tensors(hv, self.device), 600.0)
         return vals or None
 
-    def _open_loader(self, i, state, epoch, perm):
-        """組 i の読み込み。キャッシュは組ごとのフォルダ（BatchLoader は作るとき、フォルダの shk_cache_ を消すため）。"""
+    def _on_open(self, i):
+        # 新しいローダーのキャッシュの記録は 0 件から（以前は作り直しても戻さず、周回の後の記録を読み落としていた）
+        self.cache_seen[i] = 0
+
+    def _make_loader(self, i, paths, epoch, state):
+        """組 i の、周回 epoch のローダー（paths はその周回の順番）。キャッシュは組ごとのフォルダ
+        （BatchLoader は作るとき、フォルダの shk_cache_ を消すため）。周回の扱いは EpochReader。"""
         d, t, s = self.d, self.t, self.sources[i]
-        if self.loaders[i] is not None:
-            self.bad_closed += self.loaders[i].skipped()
-        self.loaders[i] = None
-        self.states[i]["epoch"], self.states[i]["perm"] = epoch, perm
         cache = os.path.join(d["cache_dir"], f"src{i}") if d["cache_dir"] else None
         if cache:
             os.makedirs(cache, exist_ok=True)
-        paths = [s["paths"][j] for j in perm]
-        self.loaders[i] = shikibu_feat.BatchLoader(
+        return shikibu_feat.BatchLoader(
             paths, self.counts[i], 0, shuffle_buffer=self.shuffles[i], seed=self._seed(i, epoch),
             num_threads=self.threads[i], cache_dir=cache, max_cached=d["max_cached"],
             resume_state=state, output="dl", fmt=s["format"], require_move=s["policy"],
@@ -612,23 +643,20 @@ class DLTrainer:
     def _fetch(self):
         """各組から 1 バッチずつ読み、1 つにまとめて device へ送り始める。組ごとの情報（マスク）も付ける。"""
         parts = []
+        t0 = time.monotonic()  # ローダーを待った時間（周回の作り直しを含む）。log の data_wait_sec
         for i, s in enumerate(self.sources):
-            b = next(self.loaders[i], None)
-            if b is None:  # この組は 1 周終わった。次の周回は、この組だけ並べ替えてから
-                epoch = self.states[i]["epoch"] + 1
-                self._open_loader(i, None, epoch, epoch_perm(len(s["paths"]), self._seed(i, epoch), epoch))
-                b = next(self.loaders[i], None)
-                if b is None:
-                    raise RuntimeError(f"組 {s['name']} の局面が1つも読めなかった")
+            b = self.readers[i].next()  # この組が 1 周終わったら、この組だけ次の周回の順番で
+            if b is None:
+                raise RuntimeError(f"組 {s['name']} の局面が1つも読めなかった")
             parts.append((i, b))
+        self.wait_sec += time.monotonic() - t0
         self._log_cache_events()
         batch = self._combine(parts)
-        bad = self.bad_base + self.bad_closed + sum(ld.skipped() for ld in self.loaders)
+        bad = self.bad_base + sum(r.skipped() for r in self.readers)
         if bad > 0 and not self.bad_announced:
             print(f"壊れたレコードを飛ばしました（ここまでに {bad} 件）。学習は続けます", flush=True)
             self.bad_announced = True
-        meta = {"states": [{"epoch": self.states[i]["epoch"], "perm": self.states[i]["perm"],
-                            "loader_state": dict(self.loaders[i].state())} for i in range(len(self.sources))],
+        meta = {"states": [r.position() for r in self.readers],
                 "bad": bad, "counts": {self.names[i]: len(b["move"]) for i, b in parts}}
         x, ev = self.prefetch.send(batch)
         return x, ev, meta
@@ -651,8 +679,8 @@ class DLTrainer:
     def _log_cache_events(self):
         if not self.d["cache_dir"]:
             return
-        for i, ld in enumerate(self.loaders):
-            evs = ld.cache_events()
+        for i, r in enumerate(self.readers):
+            evs = r.loader.cache_events()
             for e in evs[self.cache_seen[i]:]:
                 msg = f"キャッシュのコピーが失敗（組 {self.names[i]}・{e['file']}・{e['attempt']} 回目）：{e['error']}"
                 print(msg, file=sys.stderr, flush=True)
@@ -695,12 +723,11 @@ class DLTrainer:
             "file_perm": self.states[0]["perm"],
             "bad_records": self.bad_records,
         }
-        tmp = self.ckpt_path + ".tmp"
-        torch.save(state, tmp)
-        os.replace(tmp, self.ckpt_path)
+        sec = save_checkpoint(self.ckpt_path, state)
         self.last_save = time.monotonic()
         self.saved_step = self.step
-        self._log({"kind": "save", "step": self.step, "epoch": self.states[0]["epoch"], "reason": reason})
+        self._log({"kind": "save", "step": self.step, "epoch": self.states[0]["epoch"], "reason": reason,
+                   "seconds": round(sec, 3)})
 
     def _train_step(self, x, ev, meta):
         x = self.prefetch.ready(x, ev)
@@ -753,24 +780,9 @@ class DLTrainer:
             }
         return out
 
-    def _time_up(self):
-        mm = float(self.t["max_minutes"])
-        return mm > 0 and time.monotonic() - self.t0 >= mm * 60.0
-
-    def _report(self, now):
-        t = self.t
-        done = self.step - self.step_train0
-        eta = max(0.0, (t["max_steps"] - self.step) * (now - self.t_train0) / done) if done > 0 else None
-        pps = self.pos_since_print / max(now - self.last_print, 1e-9)
-        pct = 100.0 * self.step / t["max_steps"]
-        print(f"[{pct:5.1f}%] step {self.step:,} / {t['max_steps']:,}  残り {fmt_sec(eta)}  {pps / 1e4:.1f}万局面/秒",
-              flush=True)
-        self.status.progress(self.step, t["max_steps"], eta)
-        self.last_print, self.pos_since_print, self.printed_step = now, 0, self.step
-
     def _fill_monitor(self, stop):
         """buffer_fill の間、読んだ件数（理由別）を 30 秒ごとに標準エラーと log.jsonl に出す（M11.1）。"""
-        handles = [ld.stats() for ld in self.loaders]
+        handles = [r.loader.stats() for r in self.readers]
         while not stop.wait(DRY_LOG_SEC):
             snap = [h.snapshot() for h in handles]
             msg = "; ".join(f"{n}: 読んだ {s['processed']:,}・使えた {s['kept']:,}"
@@ -782,65 +794,48 @@ class DLTrainer:
     def _validate(self):
         for source, (val, scale) in self.val.items():
             s = self.eval_scale if scale is None else scale
+            tv = time.monotonic()
             r = evaluate(self.model, val, s, self.device, self.t["amp"], self.t["channels_last"])
-            self._log({"kind": "val", "step": self.step, "source": source, **r})
+            self._log({"kind": "val", "step": self.step, "source": source, **r,
+                       "seconds": round(time.monotonic() - tv, 3)})
 
-    def run(self):
-        t = self.t
-        save_interval = t["save_every_minutes"] * 60.0
+    # ---- 回す枠（train_common.TrainLoop）に渡す部分 ----
+
+    FINAL_VALIDATE = True  # 学習の終わりにも検証する（M11）
+
+    @property
+    def cur_epoch(self):
+        return self.states[0]["epoch"]
+
+    def _emit(self, rec):
+        """1 行を書く。"type" と "kind" は同じ値（shk_monitor と受け入れテストのため）。"""
+        self.log.write({**rec, "kind": rec["type"]})
+
+    def _first_fetch(self):
         if self.d["shuffle_buffer"] > 0:
             self.status.enter("buffer_fill", self.log)
         stop = threading.Event()
         mon = threading.Thread(target=self._fill_monitor, args=(stop,), daemon=True)
         mon.start()
         try:
-            self.pending = self._fetch()
+            return self._fetch()
         finally:
             stop.set()
             mon.join(timeout=1.0)
-        self._log({"kind": "startup", "seconds": {k: round(v, 3) for k, v in self.timing.items()},
-                   "amp": t["amp"], "compile": t["compile"], "channels_last": t["channels_last"],
-                   "optimizer": t["optimizer"]})
-        self.status.enter("train", self.log)
-        self.t_train0, self.step_train0 = time.monotonic(), self.step
-        self.last_print, self.printed_step = self.t_train0, None
-        while self.step < t["max_steps"] and not self._time_up():
-            cur, self.pending = self.pending, None
-            if self.step + 1 < t["max_steps"]:
-                self.pending = self._fetch()
-            loss, loss_p, loss_v, loss_r, lr = self._train_step(*cur)
-            now = time.monotonic()
-            if self.step % t["log_every_steps"] == 0:
-                self._log({
-                    "kind": "train", "step": self.step, "epoch": self.states[0]["epoch"],
-                    "loss": float(loss.item()), "loss_p": float(loss_p.item()), "loss_v": float(loss_v.item()),
-                    "loss_r": float(loss_r.item()), "lr": lr, "bad_records": self.bad_records,
-                    "progress": self.step / t["max_steps"],
-                    "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
-                    "elapsed_sec": now - self.t0,
-                    "sources": self._per_source_row(),
-                })
-                self.last_log = now
-                self.pos_since_log = 0
-            if now - self.last_print >= float(t["progress_every_sec"]):
-                self._report(now)
-            if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
-                self._validate()
-            if time.monotonic() - self.last_save >= save_interval:
-                self.save("periodic")
-        if self.printed_step != self.step:
-            self._report(time.monotonic())
-        if self.val is not None and (t["val_every_steps"] == 0 or self.step % t["val_every_steps"] != 0):
-            self._validate()
-        if self.saved_step != self.step:
-            self.save("final")
-        self._log({"kind": "end", "step": self.step, "epoch": self.states[0]["epoch"],
-                   "elapsed_sec": time.monotonic() - self.t0,
-                   "stopped_by": "max_steps" if self.step >= t["max_steps"] else "max_minutes"})
-        self.log.close()
-        self.loaders = [None] * len(self.sources)
-        self.status.progress(self.step, t["max_steps"], 0.0)
-        self.status.enter("done")
+
+    def _startup_fields(self):
+        t = self.t
+        return {"amp": t["amp"], "compile": t["compile"], "channels_last": t["channels_last"],
+                "optimizer": t["optimizer"]}
+
+    def _train_fields(self, out):
+        loss, loss_p, loss_v, loss_r, lr = out
+        return {"loss": float(loss.item()), "loss_p": float(loss_p.item()), "loss_v": float(loss_v.item()),
+                "loss_r": float(loss_r.item()), "lr": lr, "sources": self._per_source_row()}
+
+    def _close_readers(self):
+        for r in self.readers:
+            r.close()
 
 
 def parse_args(argv):
@@ -856,6 +851,9 @@ def main(argv=None):
         check_placeholders(cfg, DL_PLACEHOLDER_KEYS)
         for src in cfg["data"]["sources"]:  # 組の glob に残った目印も止める（M11.1）
             check_placeholders({"data": {"glob": src.get("glob", "")}}, [("data", "glob")])
+        resolve_auto(cfg, args.config)  # out_dir を省いたら設定ファイルのフォルダ、num_threads = 0 なら自動
+        if args.quick:
+            apply_quick(cfg, QUICK)
         validate(cfg)
         out_dir = cfg["output"]["out_dir"]
         os.makedirs(out_dir, exist_ok=True)

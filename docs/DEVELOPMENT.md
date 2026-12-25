@@ -65,13 +65,16 @@ M2〜M4 では、変更禁止ファイルが zip（「キット」）で届き�
 ### 3.1 環境
 
 - Python 3.13 と、仮想環境を使ってください（`maturin develop` は仮想環境が無いと動きません。REPORT_M1）。
-- 必要なパッケージ：`maturin`・`pytest`・`numpy`・`cshogi`・`torch`（M3・M4 のテストが使います）。
+- 必要なパッケージ：`maturin`・`pytest`・`numpy`・`cshogi`・`torch`（M3・M4 のテストが使います）。`pyproject.toml` の `dev` にまとめてあります。
 
 ```
 python -m venv .venv && . .venv/bin/activate
-pip install maturin pytest numpy cshogi torch
+pip install -e ".[dev]"
 maturin develop --release -m crates/shk_feat/Cargo.toml
 ```
+
+- `pip install -e .` は Python 側（`python/shikibu`）だけを入れます。Rust の拡張（`shikibu_feat`）は、今までどおり `maturin develop` で入れます。
+- 入れたあとは `PYTHONPATH=python` が要りません（テストは今までどおり、自分で `PYTHONPATH` を付けて動かします）。
 
 > `.venv/` は `.gitignore` に入っています（M5.1）。それでも、仮想環境はリポジトリの外に作ることを勧めます。
 
@@ -186,8 +189,8 @@ python perf/perf_check.py --profile colab                        # Colab 本番�
 | 箇所 | 内容 | 確かめ方 |
 |---|---|---|
 | ~~`train.py` の `log_every_steps`~~ | **M5.1 で解決**：1 以上を検査する（0 は設定エラー） | — |
-| `train.py` の `save_every_minutes` | 0 だと、毎ステップ保存になる（0 で「保存しない」ではない） | コードの読み（実行はしていない） |
-| `train.py` の `main()` | `ValueError`・`RuntimeError`・`FileExistsError` しか捕まえない。壊れた checkpoint による `KeyError` などは、トレースバックで止まる | コードの読み |
+| ~~`train.py` の `save_every_minutes`~~ | **解決**：0 なら時間では保存しない（NNUE・DL とも） | — |
+| ~~`train.py` の `main()`~~ | **解決**：checkpoint は `train_common.open_checkpoint` で読み、読めないものや項目の欠けたものは「エラー:」の 1 行で止まる（NNUE・DL とも） | — |
 | `train.py` の再開 | 再開すると、`eval_scale` の設定は無視され、勝敗欠損の判定もやり直さない。ファイル数が同じで中身の違う `train_glob` は見つからない | コードの読み |
 | ~~`tools/shk_tools.py` の `shuffle`~~ | **M5.1 で解決**：出力先が空でないときは「エラー:」の1行で終わる | — |
 | `tools/shk_monitor.py` | `STDOUT` と既定の `REPO` が `/content`（Colab 専用）。二重起動は M5.1 のロックで断られ、表示に理由が出る | コードの読み |
