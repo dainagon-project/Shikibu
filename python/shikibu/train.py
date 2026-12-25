@@ -26,9 +26,9 @@ from shikibu.lock import TrainLock
 from shikibu.optim import CombinedOptimizer, LazyAdamRows, is_lazy_state
 # 共通部品（train_common）。このモジュールの名前空間にも残る（従来の参照先を変えないため）
 from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status, _on_term, check_num,
-                                  check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
+                                  apply_quick, check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
-                                  run_guarded, sample_scale_positions, seed_everything)
+                                  resolve_auto, run_guarded, sample_scale_positions, seed_everything)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
@@ -83,6 +83,11 @@ DEFAULTS = {
     },
     "output": {"out_dir": ""},
 }
+
+
+# お試し（--quick）の上書き：数分で終わる量（バッチ 65536 なら約 1.3 億局面）。検証は 500 ステップごと
+QUICK = {"train.max_steps": 2000, "train.total_steps": 2000, "train.val_every_steps": 500,
+         "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000, "data.shuffle_warm": 0}
 
 
 # ---------- 設定 ----------
@@ -758,6 +763,9 @@ def main(argv=None):
             return train_dl.main(raw_argv)
         cfg = load_config(args.config)
         check_placeholders(cfg)
+        resolve_auto(cfg, args.config)  # out_dir を省いたら設定ファイルのフォルダ、num_threads = 0 なら自動
+        if args.quick:
+            apply_quick(cfg, QUICK)
         validate(cfg)
         out_dir = cfg["output"]["out_dir"]
         ctx.lock = TrainLock.acquire(out_dir, force=args.force_unlock)  # 何かを書く前に、二重起動を確かめる

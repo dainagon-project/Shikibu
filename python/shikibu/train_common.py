@@ -215,12 +215,48 @@ class JsonlLog:
 # ---------- main の枠 ----------
 
 def make_parser(prog, force_unlock_help):
-    """学習器の共通の引数（--config・--resume・--force-unlock）の解釈器を作る。"""
+    """学習器の共通の引数（--config・--resume・--force-unlock・--quick）の解釈器を作る。"""
     p = argparse.ArgumentParser(prog=prog)
     p.add_argument("--config", required=True, help="設定ファイル（TOML）")
     p.add_argument("--resume", action="store_true", help="checkpoint.pt から続ける")
     p.add_argument("--force-unlock", action="store_true", help=force_unlock_help)
+    p.add_argument("--quick", action="store_true",
+                   help="お試し：短い学習で動くことを確かめる（出力は <out_dir>/quick。設定ファイルは書き換えない）")
     return p
+
+
+# ---------- 自動の値とお試し ----------
+
+def auto_threads():
+    """num_threads = 0 のときのスレッド数：論理コア数 − 1（主スレッドの分を残す。最低 1）。"""
+    return max(1, (os.cpu_count() or 2) - 1)
+
+
+def resolve_auto(cfg, config_path):
+    """設定の「自動」の値を、実際の値に置き換える（cfg をその場で書き換えて返す）。
+
+    - output.out_dir が空なら、設定ファイルのあるフォルダ（設定ファイルを出力フォルダに置く使い方）
+    - data.num_threads が 0 なら、論理コア数 − 1
+    置き換えた後の値が log.jsonl の start 行と checkpoint の config に残る。
+    """
+    o, d = cfg["output"], cfg["data"]
+    if not o["out_dir"]:
+        o["out_dir"] = os.path.dirname(os.path.abspath(config_path))
+    if d["num_threads"] == 0:
+        d["num_threads"] = auto_threads()
+    return cfg
+
+
+def apply_quick(cfg, overrides):
+    """お試し（--quick）の上書き。overrides は {"train.max_steps": 5000, …}。
+    shuffle_buffer は小さくするだけ（元が小さければそのまま）。出力は <out_dir>/quick に分ける。"""
+    for k, v in overrides.items():
+        sec, _, key = k.partition(".")
+        if key == "shuffle_buffer":
+            v = min(cfg[sec][key], v)
+        cfg[sec][key] = v
+    cfg["output"]["out_dir"] = os.path.join(cfg["output"]["out_dir"], "quick")
+    return cfg
 
 
 def _on_term(signum, frame):
