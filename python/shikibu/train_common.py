@@ -169,6 +169,58 @@ def sample_scale_positions(paths, limit, seed, out_path):
     return [out_path], count
 
 
+class EpochReader:
+    """1 組の学習ファイルを、周回しながら読む（NNUE・DL 共通）。
+
+    - 周回 e のファイルの順番は epoch_perm(ファイル数, perm_seed(e), e)。1 周読み終えたら、次の周回の順番で
+      ローダーを作り直す（今の checkpoint の file_perm・epoch・loader_state と同じ決め方）
+    - make(順番に並べたパス, 周回, 再開位置) が BatchLoader を作る（組ごとのバッチの大きさ・シャッフル・キャッシュなど）
+    - 閉じたローダーで飛ばしたレコードの数を足していく（skipped）
+    - ローダーを作り直すたびに on_open() を呼ぶ（キャッシュの記録の読み位置を 0 に戻すため）
+    - position() は「最後に返したバッチの直後」の読み位置。学習器は、そのバッチを学習し終えてから checkpoint に書く
+    """
+
+    def __init__(self, paths, make, perm_seed, epoch=0, perm=None, state=None, on_open=None):
+        self.paths = list(paths)
+        self.make = make
+        self.perm_seed = perm_seed
+        self.on_open = on_open
+        self.loader = None
+        self.bad_closed = 0
+        if perm is None:
+            perm = epoch_perm(len(self.paths), perm_seed(epoch), epoch)
+        self.open(epoch, perm, state)
+
+    def open(self, epoch, perm, state=None):
+        if self.loader is not None:
+            self.bad_closed += self.loader.skipped()  # 閉じるローダーで飛ばした数を残す（M8.1）
+        self.loader = None  # 前のローダーを止めてからでないと、キャッシュ先を作り直せない
+        self.epoch, self.perm = epoch, list(perm)
+        self.loader = self.make([self.paths[j] for j in self.perm], epoch, state)
+        if self.on_open is not None:
+            self.on_open()
+
+    def next(self):
+        """次のバッチ。1 周終わったら次の周回へ進む。次の周回でも 1 つも読めなければ None。"""
+        b = next(self.loader, None)
+        if b is None:
+            e = self.epoch + 1
+            self.open(e, epoch_perm(len(self.paths), self.perm_seed(e), e))
+            b = next(self.loader, None)
+        return b
+
+    def position(self):
+        return {"epoch": self.epoch, "perm": list(self.perm), "loader_state": dict(self.loader.state())}
+
+    def skipped(self):
+        return self.bad_closed + (self.loader.skipped() if self.loader is not None else 0)
+
+    def close(self):
+        if self.loader is not None:
+            self.bad_closed += self.loader.skipped()
+        self.loader = None
+
+
 def pick_device(name):
     if name == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")

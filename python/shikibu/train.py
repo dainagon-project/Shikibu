@@ -29,7 +29,7 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   apply_quick, check_placeholders, epoch_perm, eval_scale_setting, fmt_sec, is_dl_config,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
-                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint)
+                                  step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
@@ -455,18 +455,18 @@ class Trainer:
         self.pos_since_print = 0
         self.wait_sec = 0.0  # 直前の train 行からの、ローダーを待った秒数
         self._write_start()
-        self.loader = None
+        self.reader = None
         self.cache_seen = 0
         if d["cache_dir"]:
             self.status.enter("prefetch", self.log)
         # 壊れたレコードの数（M8.1）。学習済みの位置までの合計を checkpoint に書く。再開したら、その値から続ける。
         self.bad_base = int(ck["bad_records"]) if ck is not None and "bad_records" in ck else 0
-        self.bad_closed = 0      # 閉じたローダーで飛ばした数（周回をまたいで足す）
         self.bad_records = self.bad_base
         self.bad_announced = False
-        self._open_loader(loader_state, self.epoch, self.perm)
-        # 学習済みの位置（checkpoint に書く）。先読みの位置（rd_*）とは分けて持つ（M8）
-        self.loader_state = dict(self.loader.state())
+        self.reader = EpochReader(self.paths, self._make_loader, lambda epoch: self.t["seed"],
+                                  epoch=self.epoch, perm=self.perm, state=loader_state, on_open=self._on_open)
+        # 学習済みの位置（checkpoint に書く）。先読みの位置（reader の位置）とは分けて持つ（M8）
+        self.loader_state = dict(self.reader.loader.state())
 
     def _check_missing(self, missing, setting):
         """勝敗の欠損の扱い（§S4）。欠損のときに使えない組み合わせは止める。"""
@@ -559,15 +559,13 @@ class Trainer:
             raise RuntimeError("検証データが空")
         return to_device(batch, self.device)
 
-    def _open_loader(self, state, epoch, perm):
+    def _on_open(self):
+        self.cache_seen = 0  # 新しいローダーのキャッシュの記録は 0 件から
+
+    def _make_loader(self, paths, epoch, state):
+        """周回 epoch のローダー（paths はその周回の順番に並べたもの）。周回の扱いは EpochReader。"""
         d, t = self.d, self.t
-        if self.loader is not None:
-            self.bad_closed += self.loader.skipped()  # 閉じるローダーで飛ばした数を残す（M8.1）
-        self.loader = None  # 前のローダーを止めてからでないと、キャッシュ先を作り直せない
-        self.cache_seen = 0
-        self.rd_epoch, self.rd_perm = epoch, perm  # ローダーが今いる周回と順番（先読みの位置）
-        paths = [self.paths[i] for i in perm]  # 周回ごとの順番
-        self.loader = shikibu_feat.BatchLoader(
+        return shikibu_feat.BatchLoader(
             paths, t["batch_size"], self.version,
             shuffle_buffer=d["shuffle_buffer"], seed=t["seed"] + epoch,
             num_threads=d["num_threads"], cache_dir=d["cache_dir"] or None,
@@ -578,28 +576,22 @@ class Trainer:
         """次のバッチを読み、device へ送り始める。読んだ位置（周回・順番・loader_state）も一緒に返す（M8）。
         ローダーを待った時間（周回の境目の作り直しを含む）を self.wait_sec に足す（log の data_wait_sec）。"""
         t0 = time.monotonic()
-        batch = next(self.loader, None)
-        if batch is None:  # 1周終わった。次の周は seed + 周回番号 の順番で
-            self.rd_epoch += 1
-            self.rd_perm = epoch_perm(len(self.paths), self.t["seed"], self.rd_epoch)
-            self._open_loader(None, self.rd_epoch, self.rd_perm)
-            batch = next(self.loader, None)
-            if batch is None:
-                raise RuntimeError("局面が1つも読めなかった")
+        batch = self.reader.next()  # 1周終わったら、次の周は seed + 周回番号 の順番で
+        if batch is None:
+            raise RuntimeError("局面が1つも読めなかった")
         self.wait_sec += time.monotonic() - t0
-        bad = self.bad_base + self.bad_closed + self.loader.skipped()
+        bad = self.bad_base + self.reader.skipped()
         if bad > 0 and not self.bad_announced:
             print(f"壊れたレコードを飛ばしました（ここまでに {bad} 件）。学習は続けます", flush=True)
             self.bad_announced = True
-        meta = {"epoch": self.rd_epoch, "perm": self.rd_perm, "loader_state": dict(self.loader.state()),
-                "bad": bad}
+        meta = {**self.reader.position(), "bad": bad}
         x, ev = self.prefetch.send(batch)
         return x, ev, meta
 
     def _emit_cache(self):
         if not self.d["cache_dir"]:
             return
-        stats = self.loader.cache_stats()
+        stats = self.reader.loader.cache_stats()
         new = list(stats[self.cache_seen:])
         self.cache_seen = len(stats)
         self.log.write({"type": "cache", "step": self.step, "epoch": self.epoch,
@@ -744,7 +736,7 @@ class Trainer:
         self.log.write({"type": "end", "step": self.step, "epoch": self.epoch,
                         "elapsed_sec": time.monotonic() - self.t0})
         self.log.close()
-        self.loader = None
+        self.reader.close()
         self.status.progress(self.step, t["max_steps"], 0.0)
         self.status.enter("done")
 
