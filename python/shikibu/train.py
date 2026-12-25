@@ -40,6 +40,10 @@ LIMIT = 127.0 / 64.0  # §F3.3 の Linear の重みの範囲
 # 再開に要る checkpoint の項目（欠けていれば、読む前に理由を出して止める）
 CHECKPOINT_KEYS = ("model", "optimizer", "step", "epoch", "loader_state", "eval_scale", "eval_scale_source",
                    "lam", "network", "rng")
+# 学習器が読む特徴の番号と区切りの型。int32 は int64 の半分の大きさで、固定メモリへの写しと GPU への転送が半分になる。
+# nn.EmbeddingBag・Triton のカーネルの結果は int64 と同じ（足す順番は変わらない）。
+INDEX_DTYPE = "int32"
+
 BATCH_KEYS = ("stm_indices", "stm_offsets", "nstm_indices", "nstm_offsets", "score", "result", "kings")
 
 DEFAULTS = {
@@ -556,7 +560,7 @@ class Trainer(TrainLoop):
         if not self.d["val_path"]:
             return None
         loader = shikibu_feat.BatchLoader([self.d["val_path"]], self.t["val_positions"], self.version,
-                                          0, 0, self.d["num_threads"])
+                                          0, 0, self.d["num_threads"], index_dtype=INDEX_DTYPE)
         batch = next(loader, None)
         n_bad = loader.skipped()
         del loader
@@ -577,6 +581,7 @@ class Trainer(TrainLoop):
             shuffle_buffer=d["shuffle_buffer"], seed=t["seed"] + epoch,
             num_threads=d["num_threads"], cache_dir=d["cache_dir"] or None,
             max_cached=d["max_cached"], resume_state=state, shuffle_warm=d["shuffle_warm"],
+            index_dtype=INDEX_DTYPE,
         )
 
     def _fetch(self):

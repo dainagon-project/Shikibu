@@ -41,7 +41,15 @@ use crate::rng::Rng;
 /// コピーしたファイルの名前の接頭辞。cache_dir の中で、この接頭辞のファイルだけを消す。
 const CACHE_PREFIX: &str = "shk_cache_";
 /// 1局面の特徴数の目安（作業領域と出力の確保に使う）
-const FEATS_PER_POS: usize = 128;
+/// 1 視点あたりの特徴の数の見込み（作業領域の大きさ。足りなければ伸びるが、伸ばすたびに写しが起きる）。
+/// RayPair は盤上の駒と持ち駒、隣接する駒の対で 1 視点 160 前後、HalfKP・HalfKA 系は 40 前後。
+fn feats_per_pos(version: u8) -> usize {
+    match version {
+        0 | 1 => 192,
+        12 | 13 => 224,
+        _ => 48,
+    }
+}
 /// 条件変数を待つ間隔（停止の合図を取りこぼさないため）。
 const POLL: Duration = Duration::from_millis(50);
 
@@ -73,7 +81,8 @@ struct Work {
 /// 作業係の出力の形（M11）。`Features` は従来の nn.EmbeddingBag の形、`Dl` は詰めた局面（dl.rs）。
 #[derive(Clone, Copy)]
 enum Output {
-    Features(u8),
+    /// 特徴の版と、番号の型（true なら int32。既定は int64）
+    Features(u8, bool),
     Dl { fmt: dl::Fmt, require_move: bool },
 }
 
@@ -108,7 +117,7 @@ impl LoaderStats {
 /// 1 レコードの大きさ（PSV 40・hcpe 38）。
 fn record_len(output: Output) -> usize {
     match output {
-        Output::Features(_) => REC,
+        Output::Features(..) => REC,
         Output::Dl { fmt: dl::Fmt::Hcpe, .. } => position::HCPE_BYTES,
         Output::Dl { fmt: dl::Fmt::Psv, .. } => REC,
     }
@@ -116,7 +125,8 @@ fn record_len(output: Output) -> usize {
 
 /// 1 バッチぶんの作業の結果（出力の形による）。
 enum Batch {
-    Features(Features),
+    Features(Features<i64>),
+    Features32(Features<i32>),
     Dl(dl::DlBatch),
 }
 
@@ -124,6 +134,7 @@ impl Batch {
     fn is_empty(&self) -> bool {
         match self {
             Batch::Features(f) => f.is_empty(),
+            Batch::Features32(f) => f.is_empty(),
             Batch::Dl(b) => b.is_empty(),
         }
     }
@@ -141,19 +152,38 @@ struct Done {
     n_records: u64,
 }
 
-/// 1バッチぶんの出力（nn.EmbeddingBag の形式、§S3.3）。
-pub(crate) struct Features {
-    pub(crate) stm_idx: Vec<i64>,
-    stm_off: Vec<i64>,
-    pub(crate) nstm_idx: Vec<i64>,
-    nstm_off: Vec<i64>,
+/// 特徴の番号の型（int64 か int32）。nn.EmbeddingBag はどちらも受け取る（番号と区切りは同じ型）。
+pub(crate) trait Idx: Copy + numpy::Element + Into<i64> {
+    fn from_usize(v: usize) -> Self;
+}
+
+impl Idx for i64 {
+    #[inline]
+    fn from_usize(v: usize) -> Self {
+        v as i64
+    }
+}
+
+impl Idx for i32 {
+    #[inline]
+    fn from_usize(v: usize) -> Self {
+        v as i32
+    }
+}
+
+/// 1バッチぶんの出力（nn.EmbeddingBag の形式、§S3.3）。番号と区切りの型は `I`（既定は int64）。
+pub(crate) struct Features<I: Idx> {
+    pub(crate) stm_idx: Vec<I>,
+    stm_off: Vec<I>,
+    pub(crate) nstm_idx: Vec<I>,
+    nstm_off: Vec<I>,
     score: Vec<f32>,
     result: Vec<f32>,
     /// 手番側・相手側の玉のマス（2 個ずつ。バッチの "kings"）
     kings: Vec<i64>,
 }
 
-impl Features {
+impl<I: Idx> Features<I> {
     /// 局面が 1 つも無い（このバッチの全部を飛ばした）。
     fn is_empty(&self) -> bool {
         self.score.is_empty()
@@ -161,19 +191,19 @@ impl Features {
 }
 
 /// 1 バッチの特徴。読み解けないレコードと game_result が −1〜1 の外のレコードは飛ばし、飛ばした数を返す（M8.1）。
-pub(crate) fn features_of(raw: &[u8], version: u8) -> Result<(Features, u64), String> {
+pub(crate) fn features_of<I: Idx>(raw: &[u8], version: u8) -> Result<(Features<I>, u64), String> {
     let n = raw.len() / REC;
-    // 1局面あたり両視点で約 130 個（盤上の駒と持ち駒、隣接する駒の対）
+    let per_pos = feats_per_pos(version);
     let mut f = Features {
-        stm_idx: Vec::with_capacity(n * FEATS_PER_POS),
+        stm_idx: Vec::with_capacity(n * per_pos),
         stm_off: Vec::with_capacity(n),
-        nstm_idx: Vec::with_capacity(n * FEATS_PER_POS),
+        nstm_idx: Vec::with_capacity(n * per_pos),
         nstm_off: Vec::with_capacity(n),
         score: Vec::with_capacity(n),
         result: Vec::with_capacity(n),
         kings: Vec::with_capacity(2 * n),
     };
-    let mut buf: Vec<u32> = Vec::with_capacity(FEATS_PER_POS);
+    let mut buf: Vec<u32> = Vec::with_capacity(per_pos);
     let mut skipped = 0u64;
     for rec in raw.chunks_exact(REC) {
         let (pos, score, _, _, result) = match position::decode_psv(rec) {
@@ -191,12 +221,12 @@ pub(crate) fn features_of(raw: &[u8], version: u8) -> Result<(Features, u64), St
         let nstm = 1 - stm;
         // 局面の駒の一覧は両視点で使い回す
         let pieces = raypair::Pieces::new(&pos);
-        f.stm_off.push(f.stm_idx.len() as i64);
+        f.stm_off.push(I::from_usize(f.stm_idx.len()));
         feature::side_features(&pos, &pieces, stm, version, &mut buf)?;
-        f.stm_idx.extend(buf.iter().map(|&i| i as i64));
-        f.nstm_off.push(f.nstm_idx.len() as i64);
+        f.stm_idx.extend(buf.iter().map(|&i| I::from_usize(i as usize)));
+        f.nstm_off.push(I::from_usize(f.nstm_idx.len()));
         feature::side_features(&pos, &pieces, nstm, version, &mut buf)?;
-        f.nstm_idx.extend(buf.iter().map(|&i| i as i64));
+        f.nstm_idx.extend(buf.iter().map(|&i| I::from_usize(i as usize)));
         f.score.push(score as f32);
         f.result.push((result as f32 + 1.0) * 0.5);
         let (king_stm, king_nstm) = feature::king_squares(&pos)?;
@@ -568,8 +598,12 @@ fn work_loop(output: Output, rx: Arc<Mutex<Receiver<Work>>>, done: Sender<Done>,
         };
         let (body, skipped) = match w.raw {
             Ok(Some(raw)) => match output {
-                Output::Features(version) => match features_of(&raw, version) {
+                Output::Features(version, false) => match features_of::<i64>(&raw, version) {
                     Ok((f, skipped)) => (Ok(Some(Batch::Features(f))), [skipped, 0, 0]),
+                    Err(msg) => (Err(msg), [0; 3]),
+                },
+                Output::Features(version, true) => match features_of::<i32>(&raw, version) {
+                    Ok((f, skipped)) => (Ok(Some(Batch::Features32(f))), [skipped, 0, 0]),
                     Err(msg) => (Err(msg), [0; 3]),
                 },
                 Output::Dl { fmt, require_move } => {
@@ -587,6 +621,7 @@ fn work_loop(output: Output, rx: Arc<Mutex<Receiver<Work>>>, done: Sender<Done>,
         if let Ok(Some(b)) = &body {
             let kept = match b {
                 Batch::Features(f) => f.score.len() as u64,
+                Batch::Features32(f) => f.score.len() as u64,
                 Batch::Dl(d) => d.len() as u64,
             };
             stats.kept.fetch_add(kept, Ordering::Relaxed);
@@ -639,6 +674,7 @@ fn parse_state(d: &Bound<'_, PyDict>, n_files: usize) -> PyResult<Cursor> {
 fn to_dict<'py>(py: Python<'py>, b: Batch) -> PyResult<Bound<'py, PyDict>> {
     match b {
         Batch::Features(f) => features_to_dict(py, f),
+        Batch::Features32(f) => features_to_dict(py, f),
         Batch::Dl(b) => dl_to_dict(py, b),
     }
 }
@@ -657,7 +693,7 @@ fn dl_to_dict<'py>(py: Python<'py>, b: dl::DlBatch) -> PyResult<Bound<'py, PyDic
     Ok(d)
 }
 
-fn features_to_dict<'py>(py: Python<'py>, f: Features) -> PyResult<Bound<'py, PyDict>> {
+fn features_to_dict<'py, I: Idx>(py: Python<'py>, f: Features<I>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("stm_indices", f.stm_idx.into_pyarray(py))?;
     d.set_item("stm_offsets", f.stm_off.into_pyarray(py))?;
@@ -701,7 +737,7 @@ impl BatchLoader {
     #[new]
     #[pyo3(signature = (paths, batch_size, version, shuffle_buffer=0, seed=0, num_threads=1,
                         cache_dir=None, max_cached=3, resume_state=None, shuffle_warm=0, output="features",
-                        fmt="psv", require_move=true))]
+                        fmt="psv", require_move=true, index_dtype="int64"))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         paths: Vec<String>,
@@ -717,7 +753,14 @@ impl BatchLoader {
         output: &str,
         fmt: &str,
         require_move: bool,
+        index_dtype: &str,
     ) -> PyResult<Self> {
+        // 特徴の番号と区切りの型："int64"（既定。従来どおり）か "int32"（半分の大きさ。学習器が使う）
+        let idx32 = match index_dtype {
+            "int64" => false,
+            "int32" => true,
+            _ => return Err(PyValueError::new_err(format!("index_dtype は \"int64\" か \"int32\": {index_dtype}"))),
+        };
         // fmt = "psv"（既定）か "hcpe"（M11.1。output="dl" のときだけ）
         let fmt = match fmt {
             "psv" => dl::Fmt::Psv,
@@ -730,7 +773,7 @@ impl BatchLoader {
                 if fmt != dl::Fmt::Psv {
                     return Err(PyValueError::new_err("output = \"features\" は fmt = \"psv\" だけ"));
                 }
-                Output::Features(crate::check_version(version)?)
+                Output::Features(crate::check_version(version)?, idx32)
             }
             "dl" => Output::Dl { fmt, require_move },
             _ => return Err(PyValueError::new_err(format!("output は \"features\" か \"dl\": {output}"))),

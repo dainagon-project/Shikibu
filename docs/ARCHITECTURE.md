@@ -15,7 +15,7 @@ PSV（Drive の学習データ、または事前シャッフル済みのシャ�
   │  番号つきの束
   ▼
 作業係（num_threads スレッド）：PSV の解読 → 両視点の特徴抽出（RayPair_v0 / v1）
-  │  番号つきの結果（nn.EmbeddingBag の形式）
+  │  番号つきの結果（nn.EmbeddingBag の形式。番号と区切りの型は既定 int64、学習器は index_dtype="int32" で半分の大きさにして読む）
   ▼
 BatchLoader（Python のイテレータ）：番号の順に並べ直して dict（numpy）で返す
   │
