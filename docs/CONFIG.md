@@ -69,7 +69,9 @@
 | `deterministic` | 真偽値 | `false` | `true` で決定的な計算を要求する（警告付き）。CPU・`torch_threads = 1`・`shuffle_buffer = 0` のとき、通しの学習と途中再開の結果がビット単位で一致することを確かめている | M3 テスト |
 | `save_every_steps` | 整数 | `0` | この更新回数ごとに保存する。0 なら時間だけで保存する | §S6 保存と再開 |
 | `save_every_minutes` | 実数 | `30.0` | この分数ごとに保存する。**0 にしてはいけない**（下の注意） | §S6 保存と再開 |
+| `max_minutes` | 実数 | `0` | 経過時間（この実行の分）がこれを超えたら、保存して正常に終わる（`end` 行の `stopped_by` が `"max_minutes"`）。0 なら無制限（DL と同じ） | — |
 | `val_every_steps` | 整数 | `0` | この更新回数ごとに検証する。0 で検証しない。`val_path` が無いと何もしない | §S6 検証 |
+| `val_at_end` | 真偽 | `true` | 学習の終わりにも検証する（終わりのステップが `val_every_steps` の倍数でないとき。`val_path` があるとき）。DL と同じ | — |
 | `val_positions` | 整数 | `100000` | 検証に使う `val_path` の先頭の局面数。`val_path` があるとき 1以上 | §S6 検証 |
 | `log_every_steps` | 整数 | `100` | `log.jsonl` の train 行を書く間隔（更新回数）。**0 にしてはいけない**（下の注意） | — |
 | `progress_every_sec` | 実数 | `30.0` | 画面に進捗を出し、`status.json` を書く間隔（秒）。0 なら `log_every_steps` ごと | — |
@@ -201,7 +203,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `min_lr_ratio` | 実数 | `0.0` | 減衰の最後の学習率（`lr` に対する比） |
 | `eval_scale` | 文字列または正の数 | `"auto"` | `"auto"` なら勝敗から推定する（`scale_sample` 以下の局面で）。数値なら、その値を使う |
 | `scale_sample` | 整数 | `10000000` | eval_scale の推定に使う局面数の上限 |
-| `value_mix_lambda` | 実数 | `0.5` | 価値の損失の λ（0〜1）。CE（Binned Value）と BCE（勝敗）の比 |
+| `lam`（または `value_mix_lambda`） | 実数 | `0.5` | 価値の損失の λ（0〜1）。CE（Binned Value）と BCE（勝敗）の比。NNUE と同じ名前の `lam` でも、従来の `value_mix_lambda` でも書ける。両方を違う値で書くと止まる |
 | `value_loss_scale` | 実数 | `1.5` | 価値の損失全体の倍率 |
 | `label_smoothing` | 実数 | `0.03` | 方策の交差エントロピーのラベル平滑化（0 以上 1 未満） |
 | `grad_clip` | 実数 | `1.0` | 勾配のノルムの上限（`clip_grad_norm_`） |
@@ -212,6 +214,8 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `seed` | 整数 | `0` | 乱数の種（重み・ファイルの並び・シャッフル） |
 | `save_every_minutes` | 実数 | `30.0` | この分数ごとに保存する。0 にしてはいけない |
 | `max_minutes` | 実数 | `0` | 経過時間（この実行の分）がこれを超えたら、保存して正常に終わる（`end` 行の `stopped_by` が `"max_minutes"`）。0 なら無制限。Colab の 1 回 8 時間は `480` |
+| `save_every_steps` | 整数 | `0` | この更新回数ごとにも保存する。0 は無効（NNUE と同じ） |
+| `val_at_end` | 真偽 | `true` | 学習の終わりにも検証する（NNUE と同じ） |
 | `val_every_steps` | 整数 | `0` | この更新回数ごとに検証する。0 なら終わりの 1 回だけ（検証があるとき） |
 | `val_positions` | 整数 | `100000` | 検証に使う先頭の局面数（`val_path`・`val_hcpe_glob` のとき 1 以上） |
 | `log_every_steps` | 整数 | `100` | `log.jsonl` の train 行を書く間隔（1 以上） |

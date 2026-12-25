@@ -335,7 +335,7 @@ class TrainLoop:
     - save(reason)：checkpoint を書く
     - _close_readers()：ローダーを閉じる
     - cur_epoch：train 行・end 行に書く周回（学習済みの位置の周回）
-    - FINAL_VALIDATE：学習の終わりにも検証するか
+    - FINAL_VALIDATE：学習の終わりにも検証するかの既定（設定の train.val_at_end があれば、そちら）
 
     枠が持つもの：先読み（次のバッチを、今のステップを積む前に読む）、train 行（時間の内訳を含む）、
     画面の進捗と status.json、定期の検証、定期の保存（save_every_steps・save_every_minutes）、
@@ -418,7 +418,7 @@ class TrainLoop:
                 self.save("periodic")
         if self.printed_step != self.step:
             self._report(time.monotonic())
-        if self.FINAL_VALIDATE and self.val is not None and (
+        if self.t.get("val_at_end", self.FINAL_VALIDATE) and self.val is not None and (
                 t["val_every_steps"] == 0 or self.step % t["val_every_steps"] != 0):
             self._validate()
         if self.saved_step != self.step:

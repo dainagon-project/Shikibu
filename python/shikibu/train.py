@@ -76,7 +76,9 @@ DEFAULTS = {
         "deterministic": False,
         "save_every_steps": 0,
         "save_every_minutes": 30.0,
+        "max_minutes": 0,         # 0 なら無制限。> 0 なら、この分数で保存して正常に終わる（DL と同じ）
         "val_every_steps": 0,
+        "val_at_end": True,       # 学習の終わりにも検証する（val_path があるとき。DL と同じ）
         "val_positions": 100_000,
         "log_every_steps": 100,
         "progress_every_sec": 30.0,
@@ -127,6 +129,9 @@ def validate(cfg):
     _check_min(t, "save_every_steps", 0)  # 0 は無効
     _check_min(t, "val_every_steps", 0)   # 0 は無効
     _check_min(t, "progress_every_sec", 0.0)
+    _check_min(t, "max_minutes", 0.0)   # 0 は無制限
+    if not isinstance(t["val_at_end"], bool):
+        raise ValueError("train.val_at_end は true か false")
     if d["check_mode"] not in ("sample", "probe", "full"):
         raise ValueError('data.check_mode は "sample"・"probe"・"full" のどれか')
     _check_min(d, "probe_records", 3)
