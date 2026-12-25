@@ -3,6 +3,16 @@
 Colab で Shikibu の学習を最初から回すときの、順番どおりの手順です。
 切れたときの対処や注意は `docs/OPERATIONS.md`、設定の意味は `docs/CONFIG.md` にあります。
 
+> **コードを書き換えずに回すなら、`notebooks/colab_run.ipynb` を使ってください**（下の「1 本のノートブック」）。この文書の節 0〜9 は、従来のノートブック（`colab_train.ipynb`・`colab_dl.ipynb`）の手順です。
+
+## 1 本のノートブック（`colab_run.ipynb`）
+
+- 入れるのは節 2 のフォームだけです：学習の名前（`RUN`）、新しく作るときの `NETWORK`・`DATA_GLOB`・`VAL_PATH`、お試し（`QUICK`）。
+- 設定は Drive の `shikibu/runs/<RUN>/config.toml` に置きます。無ければ、ひな形（NNUE は `configs/colab_v0.toml`、DL は `configs/colab_dl.toml`）から作ります。値を変えるときは、この `config.toml` を Drive 上で書き換えます。`out_dir` は空（= 設定ファイルのフォルダ）なので、出力も同じフォルダに書きます。
+- 節 1 は、Drive の確認、リポジトリの取得（`/content/Shikibu`）、`shikibu.colab.setup()` を行います。wheel は Drive の `shikibu/wheels/<Rust のソースの指紋>/` に保存し、ソースか Python の版が変われば作り直します。
+- `QUICK` にチェックがあると、`--quick` で短い学習を `<RUN>/quick` に出します（`docs/CONFIG.md` の「自動の値とお試し」）。
+- `amp`（DL）は `"auto"` で GPU に合わせて決まり、`num_threads` は `0`（論理コア数 − 1）です。
+
 ノートブックは `notebooks/colab_train.ipynb` です。以下の「節 1」「節 2」などは、そのノートブックの見出しの番号を指します。
 学習データ・出力先・Drive のフォルダ名は、利用者が決めます。この文書の例では `<…>` の目印で書いています。
 
