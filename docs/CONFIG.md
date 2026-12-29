@@ -186,6 +186,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `num_threads` | 整数 | `1` | 作業係の数（詰めた局面の作成）。`0` なら自動（論理コア数 − 1、最低 1） |
 | `check_cache` | 真偽値 | `false` | `true` なら、組ごとの勝敗の確認と eval_scale の推定の結果を、データのフォルダの `shikibu_check_cache.json` に保存し、同じデータ（ファイルの名前・大きさ・更新時刻）・同じ組の使い方（value・result）・同じ `scale_sample`・`seed` なら、次回から読むだけにする（NNUE の `check_cache` と同じファイルに、別の鍵で入る）。`start` の次の `startup` 行の `check_cache` に、組ごとの `hit`・`miss` が出る |
 | `resume_data_check` | 真偽値 | `true` | 再開のとき、組ごとの学習データ（ファイルの名前と大きさ）が checkpoint を作ったときと同じか確かめる。違えば止める。`false` なら確かめない |
+| `val_hcpe_eval_scale` | 数・文字列 | `600` | hcpe の検証（`val_hcpe_glob`）で、評価値を勝率にする尺度。`600` は従来の決め打ち。`"train"` は学習の eval_scale（psv の検証と同じ）、`"auto"` は検証データの評価値と勝敗から推定する。使った値は `val` 行の `eval_scale` に出る |
 
 ### [model]
 

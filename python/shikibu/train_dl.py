@@ -59,6 +59,9 @@ DEFAULTS = {
         "sources": [],            # [[data.sources]]（M11.1）。空なら train_glob を 1 つの組として扱う
         "val_path": "",
         "val_hcpe_glob": "",
+        # hcpe の検証の評価値の尺度：600（従来の決め打ち）・"train"（学習の eval_scale。psv の検証と同じ）・
+        # "auto"（検証データの評価値と勝敗から推定する）・正の数
+        "val_hcpe_eval_scale": 600.0,
         "cache_dir": "",
         "max_cached": 3,
         "shuffle_buffer": 0,
@@ -150,6 +153,9 @@ def validate(cfg):
         raise ValueError("data.check_cache は true か false")
     if not isinstance(d["resume_data_check"], bool):
         raise ValueError("data.resume_data_check は true か false")
+    vs = d["val_hcpe_eval_scale"]
+    if not (vs in ("train", "auto") or (isinstance(vs, (int, float)) and not isinstance(vs, bool) and vs > 0)):
+        raise ValueError('data.val_hcpe_eval_scale は 600 などの正の数・"train"・"auto" のどれか')
     if not cfg["model"]["network"]:
         raise ValueError("model.network（dl_… の名前）を指定する")
     dl_networks.parse_dl(cfg["model"]["network"])
@@ -669,7 +675,14 @@ class DLTrainer(TrainLoop):
         if d["val_hcpe_glob"]:
             hv = load_hcpe_validation(d["val_hcpe_glob"], t["val_positions"])
             if hv is not None:
-                vals["hcpe"] = (to_tensors(hv, self.device), 600.0)
+                vs = d["val_hcpe_eval_scale"]
+                if vs == "train":
+                    scale = None  # 学習の eval_scale（psv の検証と同じ）
+                elif vs == "auto":
+                    scale = estimate_scale_from_samples(hv["score"], hv["result"])
+                else:
+                    scale = float(vs)
+                vals["hcpe"] = (to_tensors(hv, self.device), scale)
         return vals or None
 
     def _on_open(self, i):
@@ -846,7 +859,7 @@ class DLTrainer(TrainLoop):
             s = self.eval_scale if scale is None else scale
             tv = time.monotonic()
             r = evaluate(self.model, val, s, self.device, self.t["amp"], self.t["channels_last"])
-            self._log({"kind": "val", "step": self.step, "source": source, **r,
+            self._log({"kind": "val", "step": self.step, "source": source, **r, "eval_scale": float(s),
                        "seconds": round(time.monotonic() - tv, 3)})
 
     # ---- 回す枠（train_common.TrainLoop）に渡す部分 ----
