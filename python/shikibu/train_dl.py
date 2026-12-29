@@ -50,7 +50,8 @@ DRY_LOG_SEC = 30.0   # buffer_fill の間、読んだ件数を出す間隔（秒
 CHECKPOINT_KEYS = ("model", "optimizer", "step", "network", "rng")
 # お試し（--quick）の上書き：30 分・5000 ステップ。検証は 500 ステップごと（ノートブックの QUICK_TEST と同じ値）
 QUICK = {"train.max_minutes": 30, "train.total_steps": 5000, "train.max_steps": 5000,
-         "train.val_every_steps": 500, "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000}
+         "train.val_every_steps": 500, "train.val_positions": 20_000, "data.shuffle_buffer": 1_000_000,
+         "data.shuffle_warm": 0}
 
 DEFAULTS = {
     "data": {
@@ -65,6 +66,7 @@ DEFAULTS = {
         "cache_dir": "",
         "max_cached": 3,
         "shuffle_buffer": 0,
+        "shuffle_warm": 0,        # 0 は従来どおり（バッファを満たしてから学習）。>0 なら、この件数から学習を始める（NNUE と同じ）
         "num_threads": 1,
         "resume_data_check": True,  # 再開のとき、組ごとの学習データ（ファイルの名前と大きさ）が checkpoint を作ったときと同じか確かめる
         "check_cache": False,     # 開始前の確認（勝敗・eval_scale の推定）の結果を、データのフォルダに保存して次回から読むだけにする（NNUE と同じ）
@@ -151,6 +153,9 @@ def validate(cfg):
         raise ValueError("output.out_dir を指定する")
     if not isinstance(d["check_cache"], bool):
         raise ValueError("data.check_cache は true か false")
+    if not isinstance(d["shuffle_warm"], int) or isinstance(d["shuffle_warm"], bool) or \
+            not 0 <= d["shuffle_warm"] <= d["shuffle_buffer"]:
+        raise ValueError("data.shuffle_warm は 0 以上で、shuffle_buffer 以下の整数")
     if not isinstance(d["resume_data_check"], bool):
         raise ValueError("data.resume_data_check は true か false")
     vs = d["val_hcpe_eval_scale"]
@@ -459,6 +464,9 @@ class DLTrainer(TrainLoop):
         self.threads = split_threads([s["weight"] for s in self.sources], d["num_threads"])
         self.shuffles = [int(d["shuffle_buffer"] * s["weight"] / sum(x["weight"] for x in self.sources))
                          for s in self.sources]
+        # 立ち上がりの件数も、シャッフル窓と同じく重みで組に分ける（組ごとに窓の大きさ以下）
+        self.warms = [min(w, int(d["shuffle_warm"] * s["weight"] / sum(x["weight"] for x in self.sources)))
+                      for w, s in zip(self.shuffles, self.sources)]
 
         ck = open_checkpoint(self.ckpt_path, resume, required=CHECKPOINT_KEYS)
         if ck is not None:
@@ -697,7 +705,8 @@ class DLTrainer(TrainLoop):
         if cache:
             os.makedirs(cache, exist_ok=True)
         return shikibu_feat.BatchLoader(
-            paths, self.counts[i], 0, shuffle_buffer=self.shuffles[i], seed=self._seed(i, epoch),
+            paths, self.counts[i], 0, shuffle_buffer=self.shuffles[i], shuffle_warm=self.warms[i],
+            seed=self._seed(i, epoch),
             num_threads=self.threads[i], cache_dir=cache, max_cached=d["max_cached"],
             resume_state=state, output="dl", fmt=s["format"], require_move=s["policy"],
         )
@@ -875,7 +884,7 @@ class DLTrainer(TrainLoop):
         self.log.write({**rec, "kind": rec["type"]})
 
     def _first_fetch(self):
-        if self.d["shuffle_buffer"] > 0:
+        if self.d["shuffle_buffer"] > 0 and self.d["shuffle_warm"] == 0:
             self.status.enter("buffer_fill", self.log)
         stop = threading.Event()
         mon = threading.Thread(target=self._fill_monitor, args=(stop,), daemon=True)
@@ -889,7 +898,8 @@ class DLTrainer(TrainLoop):
     def _startup_fields(self):
         t = self.t
         return {"amp": t["amp"], "compile": t["compile"], "channels_last": t["channels_last"],
-                "optimizer": t["optimizer"], "check_cache": self.cache_hits or "off"}
+                "optimizer": t["optimizer"], "check_cache": self.cache_hits or "off",
+                "shuffle_warm": self.d["shuffle_warm"]}
 
     def _train_fields(self, out):
         loss, loss_p, loss_v, loss_r, lr = out

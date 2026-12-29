@@ -184,6 +184,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `max_cached` | 整数 | `3` | `cache_dir` に同時に置くファイル数の上限（1 以上） |
 | `shuffle_buffer` | 整数 | `0` | 学習中のシャッフル窓（局面数）。0 なら使わない |
 | `num_threads` | 整数 | `1` | 作業係の数（詰めた局面の作成）。`0` なら自動（論理コア数 − 1、最低 1） |
+| `shuffle_warm` | 整数 | `0` | 0 なら従来どおり（シャッフル窓を満たしてから学習を始める）。`shuffle_buffer` 以下の値なら、その件数から学習を始め、窓を学習しながら広げる（NNUE の `shuffle_warm` と同じ。組には重みで分ける）。お試しでは 0。学習の初めの並びが変わる |
 | `check_cache` | 真偽値 | `false` | `true` なら、組ごとの勝敗の確認と eval_scale の推定の結果を、データのフォルダの `shikibu_check_cache.json` に保存し、同じデータ（ファイルの名前・大きさ・更新時刻）・同じ組の使い方（value・result）・同じ `scale_sample`・`seed` なら、次回から読むだけにする（NNUE の `check_cache` と同じファイルに、別の鍵で入る）。`start` の次の `startup` 行の `check_cache` に、組ごとの `hit`・`miss` が出る |
 | `resume_data_check` | 真偽値 | `true` | 再開のとき、組ごとの学習データ（ファイルの名前と大きさ）が checkpoint を作ったときと同じか確かめる。違えば止める。`false` なら確かめない |
 | `val_hcpe_eval_scale` | 数・文字列 | `600` | hcpe の検証（`val_hcpe_glob`）で、評価値を勝率にする尺度。`600` は従来の決め打ち。`"train"` は学習の eval_scale（psv の検証と同じ）、`"auto"` は検証データの評価値と勝敗から推定する。使った値は `val` 行の `eval_scale` に出る |
