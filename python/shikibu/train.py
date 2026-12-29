@@ -11,9 +11,11 @@ import glob
 import hashlib
 import json
 import os
+import queue
 import random
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -91,6 +93,7 @@ DEFAULTS = {
         "ft_optimizer": "adamw",  # "adamw"（従来）・"lazy_adam"（第1層は使った行だけ更新。数学的に AdamW と違う）
         "fast": False,            # CUDA のとき、2 層目以降を bf16 の自動混合精度で計算する（GPU が無ければ無視）
         "ft_kernel": "torch",     # 第1層の計算："torch"（従来）・"triton"（専用カーネル。M9.1。ft_forward・ft_grad は "dense" のみ）
+        "feed_thread": "auto",    # 読み込みと GPU への送り始めを別のスレッドで行う："auto"（CUDA のときだけ）・true・false
     },
     "output": {"out_dir": ""},
 }
@@ -157,6 +160,8 @@ def validate(cfg):
         raise ValueError("train.fast は true か false")
     if t["ft_kernel"] not in ("torch", "triton"):
         raise ValueError('train.ft_kernel は "torch" か "triton"')
+    if t["feed_thread"] not in ("auto", True, False):
+        raise ValueError('train.feed_thread は "auto"・true・false のどれか')
     if t["ft_kernel"] == "triton" and (t["ft_forward"] != "dense" or t["ft_grad"] != "dense"):
         raise ValueError('train.ft_kernel = "triton" のときは ft_forward・ft_grad を "dense" にする')
 
@@ -331,6 +336,56 @@ def to_device(batch, device):
     return out
 
 
+class Feeder:
+    """読み込み（ローダーを待つ）と device への送り始めを、学習の本体とは別のスレッドで行う。
+
+    本体のスレッドは、GPU の計算を積むだけになる（固定メモリへの写しと、ローダーの待ちが本体から外れる）。
+    produce() は 1 バッチを読んで送り始め、(テンソル, event, 位置) を返す。順番はそのまま（結果は同期版と同じ）。
+    先読みは depth バッチまで。ローダーは別スレッドから同時に触れないので、本体が触るときは lock を取る。
+    """
+
+    def __init__(self, produce, depth=2):
+        self.q = queue.Queue(maxsize=depth)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.th = threading.Thread(target=self._loop, args=(produce,), name="shikibu-feed", daemon=True)
+        self.th.start()
+
+    def _loop(self, produce):
+        try:
+            while not self.stop.is_set():
+                with self.lock:
+                    item = produce()
+                if not self._put(("ok", item)):
+                    return
+        except BaseException as e:  # 本体の get() で投げ直す
+            self._put(("err", e))
+
+    def _put(self, item):
+        while not self.stop.is_set():
+            try:
+                self.q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def get(self):
+        kind, v = self.q.get()
+        if kind == "err":
+            raise v
+        return v
+
+    def close(self):
+        self.stop.set()
+        while self.th.is_alive():
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                pass
+            self.th.join(timeout=0.1)
+
+
 class Prefetcher:
     """次のバッチの転送を、今のステップの計算と重ねる（M8）。
 
@@ -437,6 +492,9 @@ class Trainer(TrainLoop):
         self.optimizer = build_optimizer(self.model, t["lr"], t["weight_decay"],
                                          fused=self.device.type == "cuda", ft_optimizer=t["ft_optimizer"])
         self.prefetch = Prefetcher(self.device)
+        ft = t["feed_thread"]
+        self.use_feeder = ft is True or (ft == "auto" and self.device.type == "cuda")
+        self.feeder = None
 
         if ck is None:
             t0 = time.monotonic()
@@ -586,12 +644,24 @@ class Trainer(TrainLoop):
 
     def _fetch(self):
         """次のバッチを読み、device へ送り始める。読んだ位置（周回・順番・loader_state）も一緒に返す（M8）。
-        ローダーを待った時間（周回の境目の作り直しを含む）を self.wait_sec に足す（log の data_wait_sec）。"""
+        本体が待った時間を self.wait_sec に足す（log の data_wait_sec）。feed_thread のときは、別スレッドの
+        先読みを待った時間（読み込みが計算に追いつかなかった分）。"""
+        if self.feeder is None:
+            out = self._read_and_send()
+            self.wait_sec += self.read_sec  # 同期版は従来どおり、ローダーを待った時間だけ
+            return out
+        t0 = time.monotonic()
+        out = self.feeder.get()
+        self.wait_sec += time.monotonic() - t0
+        return out
+
+    def _read_and_send(self):
+        """1 バッチを読んで device へ送り始める（同期版はここを本体で、feed_thread では別スレッドで呼ぶ）。"""
         t0 = time.monotonic()
         batch = self.reader.next()  # 1周終わったら、次の周は seed + 周回番号 の順番で
+        self.read_sec = time.monotonic() - t0
         if batch is None:
             raise RuntimeError("局面が1つも読めなかった")
-        self.wait_sec += time.monotonic() - t0
         bad = self.bad_base + self.reader.skipped()
         if bad > 0 and not self.bad_announced:
             print(f"壊れたレコードを飛ばしました（ここまでに {bad} 件）。学習は続けます", flush=True)
@@ -603,7 +673,11 @@ class Trainer(TrainLoop):
     def _emit_cache(self):
         if not self.d["cache_dir"]:
             return
-        stats = self.reader.loader.cache_stats()
+        if self.feeder is not None:
+            with self.feeder.lock:  # ローダーは先読みのスレッドが使っている
+                stats = self.reader.loader.cache_stats()
+        else:
+            stats = self.reader.loader.cache_stats()
         new = list(stats[self.cache_seen:])
         self.cache_seen = len(stats)
         self.log.write({"type": "cache", "step": self.step, "epoch": self.epoch,
@@ -675,6 +749,8 @@ class Trainer(TrainLoop):
             pending = self._fetch()  # 最初の1回でシャッフルバッファを満たす
         if pending is None and self.step < self.t["max_steps"]:
             pending = self._fetch()  # shuffle_warm > 0 のときは、少ない件数から始める（M9）
+        if self.use_feeder and self.step + 1 < self.t["max_steps"]:
+            self.feeder = Feeder(self._read_and_send)  # ここから先の読み込みは別スレッドで
         return pending
 
     def _startup_fields(self):
@@ -696,6 +772,9 @@ class Trainer(TrainLoop):
                     "seconds": round(time.monotonic() - tv, 3)})
 
     def _close_readers(self):
+        if self.feeder is not None:
+            self.feeder.close()
+            self.feeder = None
         self.reader.close()
 
 
