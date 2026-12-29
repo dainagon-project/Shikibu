@@ -55,7 +55,7 @@ def _kernels():
         start = tl.load(STARTS + b)
         end = tl.load(ENDS + b)
         for j in range(start, end):
-            r = tl.load(IDX + j)
+            r = tl.load(IDX + j).to(tl.int64)  # 番号が int32 でも、行 × 幅を 64 ビットで計算する
             acc += tl.load(W + r * H + hs, mask=mask, other=0.0)
             if FACT:
                 acc += tl.load(W + (n_rows + r % P) * H + hs, mask=mask, other=0.0)
@@ -71,7 +71,7 @@ def _kernels():
         start = tl.load(STARTS + b)
         end = tl.load(ENDS + b)
         for j in range(start, end):
-            r = tl.load(IDX + j)
+            r = tl.load(IDX + j).to(tl.int64)  # 番号が int32 でも、行 × 幅を 64 ビットで計算する
             tl.atomic_add(GW + r * H + hs, g, mask=mask)
             if FACT:
                 tl.atomic_add(GW + (n_rows + r % P) * H + hs, g, mask=mask)
