@@ -79,8 +79,12 @@ class Shift9(nn.Module):
         super().__init__()
         self.register_buffer("kernel", _shift_kernel(channels), persistent=False)
         self.channels = channels
+        self.as_conv = False  # ONNX の書き出し（export_dl）のときだけ True：同じ計算を固定の depthwise conv で行う
 
     def forward(self, x):
+        if self.as_conv:
+            # 各チャンネルの 3×3 の 1 か所だけが 1 の重みなので、結果は shift9 とビット単位で同じ
+            return F.conv2d(x, self.kernel, padding=1, groups=self.channels)
         return shift9(x)
 
 
