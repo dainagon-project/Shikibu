@@ -96,6 +96,49 @@ def epoch_perm(n, seed, epoch):
 
 # ---------- 部品 ----------
 
+CHECKPOINT_NAME = "checkpoint.pt"
+
+
+def checkpoint_path(out_dir):
+    return os.path.join(out_dir, CHECKPOINT_NAME)
+
+
+def open_checkpoint(path, resume, required=()):
+    """再開の判断と checkpoint の読み込み（NNUE・DL 共通）。
+
+    - checkpoint があって --resume が無ければ、上書きしないために止める（FileExistsError）
+    - --resume があって checkpoint が無ければ、知らせて最初から（None を返す）
+    - 読めない・required のキーが欠けている checkpoint は、トレースバックではなく理由を出して止める（RuntimeError）
+    返り値：読んだ dict か None（最初から）。
+    """
+    if not os.path.exists(path):
+        if resume:
+            print("checkpoint.pt が無いので最初から学習します", file=sys.stderr)
+        return None
+    if not resume:
+        raise FileExistsError(f"{path} がある。続けるなら --resume を付ける（上書きはしない）")
+    try:
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as e:  # 書きかけ・壊れたファイル。種類を問わず、学習を始める前に止める
+        raise RuntimeError(f"{path} を読めない（壊れている可能性がある）: {type(e).__name__}: {e}") from e
+    if not isinstance(ck, dict):
+        raise RuntimeError(f"{path} の中身が checkpoint の形ではない")
+    missing = [k for k in required if k not in ck]
+    if missing:
+        raise RuntimeError(f"{path} に必要な項目が無い（壊れているか、別の学習器のもの）: {missing}")
+    return ck
+
+
+def save_checkpoint(path, state):
+    """checkpoint を書く。一時ファイルに書いてから改名するので、途中で切れても古い checkpoint が残る。
+    返り値：かかった秒数。"""
+    tmp = path + ".tmp"
+    t0 = time.monotonic()
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+    return time.monotonic() - t0
+
+
 def sample_scale_positions(paths, limit, seed, out_path):
     """勝敗の確認と eval_scale の推定に使う局面を取り出す（§S4）。
 
@@ -124,6 +167,58 @@ def sample_scale_positions(paths, limit, seed, out_path):
                     out.write(f.read(ln * PSV_BYTES))
                     count += ln
     return [out_path], count
+
+
+class EpochReader:
+    """1 組の学習ファイルを、周回しながら読む（NNUE・DL 共通）。
+
+    - 周回 e のファイルの順番は epoch_perm(ファイル数, perm_seed(e), e)。1 周読み終えたら、次の周回の順番で
+      ローダーを作り直す（今の checkpoint の file_perm・epoch・loader_state と同じ決め方）
+    - make(順番に並べたパス, 周回, 再開位置) が BatchLoader を作る（組ごとのバッチの大きさ・シャッフル・キャッシュなど）
+    - 閉じたローダーで飛ばしたレコードの数を足していく（skipped）
+    - ローダーを作り直すたびに on_open() を呼ぶ（キャッシュの記録の読み位置を 0 に戻すため）
+    - position() は「最後に返したバッチの直後」の読み位置。学習器は、そのバッチを学習し終えてから checkpoint に書く
+    """
+
+    def __init__(self, paths, make, perm_seed, epoch=0, perm=None, state=None, on_open=None):
+        self.paths = list(paths)
+        self.make = make
+        self.perm_seed = perm_seed
+        self.on_open = on_open
+        self.loader = None
+        self.bad_closed = 0
+        if perm is None:
+            perm = epoch_perm(len(self.paths), perm_seed(epoch), epoch)
+        self.open(epoch, perm, state)
+
+    def open(self, epoch, perm, state=None):
+        if self.loader is not None:
+            self.bad_closed += self.loader.skipped()  # 閉じるローダーで飛ばした数を残す（M8.1）
+        self.loader = None  # 前のローダーを止めてからでないと、キャッシュ先を作り直せない
+        self.epoch, self.perm = epoch, list(perm)
+        self.loader = self.make([self.paths[j] for j in self.perm], epoch, state)
+        if self.on_open is not None:
+            self.on_open()
+
+    def next(self):
+        """次のバッチ。1 周終わったら次の周回へ進む。次の周回でも 1 つも読めなければ None。"""
+        b = next(self.loader, None)
+        if b is None:
+            e = self.epoch + 1
+            self.open(e, epoch_perm(len(self.paths), self.perm_seed(e), e))
+            b = next(self.loader, None)
+        return b
+
+    def position(self):
+        return {"epoch": self.epoch, "perm": list(self.perm), "loader_state": dict(self.loader.state())}
+
+    def skipped(self):
+        return self.bad_closed + (self.loader.skipped() if self.loader is not None else 0)
+
+    def close(self):
+        if self.loader is not None:
+            self.bad_closed += self.loader.skipped()
+        self.loader = None
 
 
 def pick_device(name):
@@ -159,6 +254,20 @@ def lr_factor(step, warmup_steps, total_steps, min_lr_ratio):
         return (step + 1) / warmup_steps
     p = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
     return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * p))
+
+
+def step_timing(wait_sec, interval_sec, device):
+    """train 行に足す、時間の内訳（どこが律速かの目安）。
+
+    data_wait_sec：直前の train 行から、学習の主スレッドがローダー（次のバッチ）を待った秒数
+    data_wait_frac：その割合（0〜1）。大きいほど、GPU（または CPU の計算）がデータを待っている。小さければ計算が律速
+    gpu_mem_gb：CUDA のとき、これまでの GPU メモリの最大の使用量（GB）
+    """
+    row = {"data_wait_sec": round(wait_sec, 4),
+           "data_wait_frac": round(min(1.0, wait_sec / interval_sec), 4) if interval_sec > 0 else None}
+    if device.type == "cuda":
+        row["gpu_mem_gb"] = round(torch.cuda.max_memory_allocated(device) / 1e9, 3)
+    return row
 
 
 def fmt_sec(s):
@@ -212,15 +321,166 @@ class JsonlLog:
         self.f.close()
 
 
+# ---------- 学習を回す枠（NNUE・DL 共通）----------
+
+class TrainLoop:
+    """学習を回す枠。NNUE（train.Trainer）と DL（train_dl.DLTrainer）が継ぎ、次だけを持つ：
+
+    - _first_fetch()：最初のバッチを読む（シャッフルバッファの充填）。(x, ev, meta) を返す
+    - _fetch()：次のバッチを読み、device へ送り始める。(x, ev, meta) を返す
+    - _train_step(x, ev, meta)：1 ステップ学習し、損失などを返す（_train_fields に渡す）
+    - _train_fields(out)：train 行に足す項目（loss・lr など）
+    - _startup_fields()：startup 行の項目
+    - _validate()：検証して val 行を書く
+    - save(reason)：checkpoint を書く
+    - _close_readers()：ローダーを閉じる
+    - cur_epoch：train 行・end 行に書く周回（学習済みの位置の周回）
+    - FINAL_VALIDATE：学習の終わりにも検証するかの既定（設定の train.val_at_end があれば、そちら）
+
+    枠が持つもの：先読み（次のバッチを、今のステップを積む前に読む）、train 行（時間の内訳を含む）、
+    画面の進捗と status.json、定期の検証、定期の保存（save_every_steps・save_every_minutes）、
+    止め方（max_steps・max_minutes）、終わりの保存と end 行。
+    """
+
+    FINAL_VALIDATE = False
+
+    def _emit(self, rec):
+        """log.jsonl に 1 行を書く。rec は "type" を持つ。"""
+        self.log.write(rec)
+
+    def _eta(self, now):
+        """残り秒数の見込み。この実行の train 段階の平均速度から求める（0 以上）。"""
+        done = self.step - self.step_train0
+        if done <= 0:
+            return None
+        return max(0.0, (self.t["max_steps"] - self.step) * (now - self.t_train0) / done)
+
+    def _progress_due(self, now):
+        pe = self.t["progress_every_sec"]
+        if pe > 0:
+            return now - self.last_print >= pe
+        return self.step % self.t["log_every_steps"] == 0
+
+    def _report(self, now):
+        """画面に進捗を1行出し、status.json を書く。"""
+        t = self.t
+        eta = self._eta(now)
+        pps = self.pos_since_print / max(now - self.last_print, 1e-9)
+        pct = 100.0 * self.step / t["max_steps"]
+        print(f"[{pct:5.1f}%] step {self.step:,} / {t['max_steps']:,}  残り {fmt_sec(eta)}  {pps / 1e4:.1f}万局面/秒",
+              flush=True)
+        self.status.progress(self.step, t["max_steps"], eta)
+        self.last_print, self.pos_since_print, self.printed_step = now, 0, self.step
+
+    def _time_up(self):
+        mm = float(self.t.get("max_minutes", 0) or 0)
+        return mm > 0 and time.monotonic() - self.t0 >= mm * 60.0
+
+    def _save_due(self):
+        """定期の保存の時。save_every_steps・save_every_minutes とも、0 なら その決め方では保存しない
+        （以前は save_every_minutes = 0 が「毎ステップ保存」になっていた）。終わりの保存は、どちらでも行う。"""
+        se = self.t.get("save_every_steps", 0) or 0
+        sm = float(self.t["save_every_minutes"])
+        by_steps = se > 0 and self.step % se == 0
+        by_time = sm > 0 and time.monotonic() - self.last_save >= sm * 60.0
+        return by_steps or by_time
+
+    def run(self):
+        t = self.t
+        t_fill = time.monotonic()
+        self.pending = self._first_fetch()
+        self.timing["first_batch"] = time.monotonic() - t_fill
+        self._emit({"type": "startup", "seconds": {k: round(v, 3) for k, v in self.timing.items()},
+                    **self._startup_fields()})
+        self.status.enter("train", self.log)
+        self.t_train0, self.step_train0 = time.monotonic(), self.step
+        # 時間の内訳は train 段階から数える（シャッフルバッファの充填は startup 行の first_batch にある）
+        self.wait_sec, self.last_log = 0.0, self.t_train0
+        self.last_print, self.printed_step = self.t_train0, None
+        while self.step < t["max_steps"] and not self._time_up():
+            cur, self.pending = self.pending, None
+            if self.step + 1 < t["max_steps"]:
+                # 次のバッチを、今のステップの計算を積む前に読んで送り始める（読み込みと計算を重ねる）
+                self.pending = self._fetch()
+            out = self._train_step(*cur)
+            now = time.monotonic()
+            if self.step % t["log_every_steps"] == 0:
+                self._emit({
+                    "type": "train", "step": self.step, "epoch": self.cur_epoch, **self._train_fields(out),
+                    "bad_records": self.bad_records, "progress": self.step / t["max_steps"],
+                    "eta_sec": self._eta(now),
+                    "positions_per_sec": self.pos_since_log / max(now - self.last_log, 1e-9),
+                    "elapsed_sec": now - self.t0,
+                    **step_timing(self.wait_sec, now - self.last_log, self.device),
+                })
+                self.last_log, self.pos_since_log, self.wait_sec = now, 0, 0.0
+            if self._progress_due(now):
+                self._report(now)
+            if self.val is not None and t["val_every_steps"] > 0 and self.step % t["val_every_steps"] == 0:
+                self._validate()
+            if self._save_due():
+                self.save("periodic")
+        if self.printed_step != self.step:
+            self._report(time.monotonic())
+        if self.t.get("val_at_end", self.FINAL_VALIDATE) and self.val is not None and (
+                t["val_every_steps"] == 0 or self.step % t["val_every_steps"] != 0):
+            self._validate()
+        if self.saved_step != self.step:
+            self.save("final")
+        self._emit({"type": "end", "step": self.step, "epoch": self.cur_epoch,
+                    "elapsed_sec": time.monotonic() - self.t0,
+                    "stopped_by": "max_steps" if self.step >= t["max_steps"] else "max_minutes"})
+        self.log.close()
+        self._close_readers()
+        self.status.progress(self.step, t["max_steps"], 0.0)
+        self.status.enter("done")
+
+
 # ---------- main の枠 ----------
 
 def make_parser(prog, force_unlock_help):
-    """学習器の共通の引数（--config・--resume・--force-unlock）の解釈器を作る。"""
+    """学習器の共通の引数（--config・--resume・--force-unlock・--quick）の解釈器を作る。"""
     p = argparse.ArgumentParser(prog=prog)
     p.add_argument("--config", required=True, help="設定ファイル（TOML）")
     p.add_argument("--resume", action="store_true", help="checkpoint.pt から続ける")
     p.add_argument("--force-unlock", action="store_true", help=force_unlock_help)
+    p.add_argument("--quick", action="store_true",
+                   help="お試し：短い学習で動くことを確かめる（出力は <out_dir>/quick。設定ファイルは書き換えない）")
     return p
+
+
+# ---------- 自動の値とお試し ----------
+
+def auto_threads():
+    """num_threads = 0 のときのスレッド数：論理コア数 − 1（主スレッドの分を残す。最低 1）。"""
+    return max(1, (os.cpu_count() or 2) - 1)
+
+
+def resolve_auto(cfg, config_path):
+    """設定の「自動」の値を、実際の値に置き換える（cfg をその場で書き換えて返す）。
+
+    - output.out_dir が空なら、設定ファイルのあるフォルダ（設定ファイルを出力フォルダに置く使い方）
+    - data.num_threads が 0 なら、論理コア数 − 1
+    置き換えた後の値が log.jsonl の start 行と checkpoint の config に残る。
+    """
+    o, d = cfg["output"], cfg["data"]
+    if not o["out_dir"]:
+        o["out_dir"] = os.path.dirname(os.path.abspath(config_path))
+    if d["num_threads"] == 0:
+        d["num_threads"] = auto_threads()
+    return cfg
+
+
+def apply_quick(cfg, overrides):
+    """お試し（--quick）の上書き。overrides は {"train.max_steps": 5000, …}。
+    shuffle_buffer は小さくするだけ（元が小さければそのまま）。出力は <out_dir>/quick に分ける。"""
+    for k, v in overrides.items():
+        sec, _, key = k.partition(".")
+        if key == "shuffle_buffer":
+            v = min(cfg[sec][key], v)
+        cfg[sec][key] = v
+    cfg["output"]["out_dir"] = os.path.join(cfg["output"]["out_dir"], "quick")
+    return cfg
 
 
 def _on_term(signum, frame):

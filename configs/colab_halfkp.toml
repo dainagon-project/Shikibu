@@ -16,7 +16,7 @@ val_path = ""
 cache_dir = "/content/shk_cache"
 max_cached = 3
 shuffle_buffer = 20000000
-num_threads = 11
+num_threads = 0   # 0 なら自動（論理コア数 − 1）
 
 [model]
 network = "HalfKPf_256Network"  # HalfKP_256Network（因数分解なし）も選べる
@@ -46,4 +46,5 @@ progress_every_sec = 30.0
 log_every_steps = 100
 
 [output]
+# 空（out_dir = ""）にすると、この設定ファイルのあるフォルダに出力する
 out_dir = "/content/drive/MyDrive/<出力のフォルダ>/runs/colab_halfkp"

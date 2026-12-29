@@ -21,24 +21,32 @@ pub fn num_features(version: u8) -> Result<u32, String> {
 /// 視点 `persp` から見た特徴の多重集合を昇順で返す（重複を含む）。
 pub fn features(pos: &Position, persp: u8, version: u8) -> Result<Vec<u32>, String> {
     let mut out = Vec::with_capacity(256);
-    side_features(pos, &raypair::Pieces::new(pos), persp, version, &mut out)?;
+    let pieces = uses_pieces(version).then(|| raypair::Pieces::new(pos));
+    side_features(pos, pieces.as_ref(), persp, version, &mut out)?;
     Ok(out)
 }
 
 /// 1 視点ぶんの特徴を `buf` に書く（`buf` の中身は消える）。
 /// `pieces` は `pos` の駒の一覧で、局面ごとに 1 回作って両視点で使い回す。
+/// 版が RayPair の駒の一覧（`raypair::Pieces`）を使うか。HalfKP・HalfKA 系は使わないので作らない。
+pub fn uses_pieces(version: u8) -> bool {
+    matches!(version, 0 | 1 | 12 | 13)
+}
+
+/// `pieces` は RayPair の版（`uses_pieces`）のときだけ要る（両視点で使い回す）。
 pub fn side_features(
     pos: &Position,
-    pieces: &raypair::Pieces,
+    pieces: Option<&raypair::Pieces>,
     persp: u8,
     version: u8,
     buf: &mut Vec<u32>,
 ) -> Result<(), String> {
+    let need = || pieces.ok_or_else(|| "RayPair の特徴には駒の一覧が要る".to_string());
     match version {
-        0 | 1 => raypair::features_from(pieces, persp, version, buf),
+        0 | 1 => raypair::features_from(need()?, persp, version, buf),
         2..=11 => halfk::features_into(pos, persp, version, buf),
         12 | 13 => {
-            raypair::features_from(pieces, persp, version - 12, buf)?;
+            raypair::features_from(need()?, persp, version - 12, buf)?;
             kingzone::features_into(pos, persp, raypair::num_features(version - 12)?, buf)?;
             buf.sort_unstable();
             Ok(())
