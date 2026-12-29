@@ -32,7 +32,8 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
                                   step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
-                                  TrainLoop)
+                                  TrainLoop, CHECK_CACHE_NAME, CHECK_CACHE_KEEP, check_key, check_cache_path,
+                                  read_check_cache, write_check_cache)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
@@ -230,50 +231,6 @@ def probe_positions(paths, per_file, out_path, max_files=0, seed=0):
                     count += len(keep)
                     skipped += len(buf) - len(keep)
     return [out_path], count, skipped
-
-
-CHECK_CACHE_NAME = "shikibu_check_cache.json"  # データのフォルダに置く（*.psv には当たらない名前）
-CHECK_CACHE_KEEP = 8
-
-
-def check_key(paths, d, t):
-    """確認の結果の鍵：ファイルの名前・大きさ・更新時刻と、確認の設定。どれかが変われば作り直す（M9）。"""
-    sig = {"v": 1,
-           "files": [[os.path.realpath(p), os.path.getsize(p), os.stat(p).st_mtime_ns] for p in paths],
-           "mode": d["check_mode"], "probe_records": d["probe_records"], "probe_files": d["probe_files"],
-           "scale_sample": t["scale_sample"], "seed": t["seed"]}
-    return hashlib.sha256(json.dumps(sig, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def check_cache_path(paths):
-    return os.path.join(os.path.dirname(os.path.realpath(paths[0])), CHECK_CACHE_NAME)
-
-
-def read_check_cache(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}  # 無い・壊れている・読めないときは、無かったものとして作り直す
-
-
-def write_check_cache(path, key, entry):
-    """確認の結果を書く（一時ファイル→改名）。書けなくても学習は続ける。"""
-    data = read_check_cache(path)
-    data.pop(key, None)
-    data[key] = entry
-    while len(data) > CHECK_CACHE_KEEP:
-        data.pop(next(iter(data)))
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, path)
-        return True
-    except OSError as e:
-        print(f"確認の結果を保存できなかった（学習は続ける）: {e}", file=sys.stderr, flush=True)
-        return False
 
 
 def configure_runtime(t):

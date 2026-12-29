@@ -43,6 +43,7 @@ cache_dir = ""
 max_cached = 3
 shuffle_buffer = 20000000
 num_threads = 0   # 0 なら自動（論理コア数 − 1）
+check_cache = true  # 開始前の確認（勝敗・eval_scale の推定）の結果をデータのフォルダに保存し、2 回目から読むだけにする
 
 [model]
 # プリセット：A（幅重視）・B（深さ重視）・X2（約 2 倍の大きさ）。名前を直接書いてもよい（例：dl_192_SHHHHT_H_HH）。

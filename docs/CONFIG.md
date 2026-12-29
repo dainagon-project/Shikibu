@@ -183,6 +183,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `max_cached` | 整数 | `3` | `cache_dir` に同時に置くファイル数の上限（1 以上） |
 | `shuffle_buffer` | 整数 | `0` | 学習中のシャッフル窓（局面数）。0 なら使わない |
 | `num_threads` | 整数 | `1` | 作業係の数（詰めた局面の作成）。`0` なら自動（論理コア数 − 1、最低 1） |
+| `check_cache` | 真偽値 | `false` | `true` なら、組ごとの勝敗の確認と eval_scale の推定の結果を、データのフォルダの `shikibu_check_cache.json` に保存し、同じデータ（ファイルの名前・大きさ・更新時刻）・同じ組の使い方（value・result）・同じ `scale_sample`・`seed` なら、次回から読むだけにする（NNUE の `check_cache` と同じファイルに、別の鍵で入る）。`start` の次の `startup` 行の `check_cache` に、組ごとの `hit`・`miss` が出る |
 
 ### [model]
 

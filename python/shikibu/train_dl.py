@@ -12,6 +12,8 @@
 """
 import functools
 import glob
+import hashlib
+import json
 import os
 import random
 import sys
@@ -32,7 +34,7 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
                                   step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
-                                  TrainLoop)
+                                  TrainLoop, check_cache_path, read_check_cache, write_check_cache)
 from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
@@ -60,6 +62,7 @@ DEFAULTS = {
         "max_cached": 3,
         "shuffle_buffer": 0,
         "num_threads": 1,
+        "check_cache": False,     # 開始前の確認（勝敗・eval_scale の推定）の結果を、データのフォルダに保存して次回から読むだけにする（NNUE と同じ）
     },
     "model": {"network": ""},
     "train": {
@@ -141,6 +144,8 @@ def validate(cfg):
         validate_sources(d["sources"])
     if not cfg["output"]["out_dir"]:
         raise ValueError("output.out_dir を指定する")
+    if not isinstance(d["check_cache"], bool):
+        raise ValueError("data.check_cache は true か false")
     if not cfg["model"]["network"]:
         raise ValueError("model.network（dl_… の名前）を指定する")
     dl_networks.parse_dl(cfg["model"]["network"])
@@ -435,6 +440,7 @@ class DLTrainer(TrainLoop):
         self.vls = float(t["value_loss_scale"])
         self.saved_step = -1
         self.timing = {}
+        self.cache_hits = {}  # 組の名前 → "hit"・"miss"（data.check_cache のとき）
         self.sources = source_list(cfg)
         for src in self.sources:
             src["paths"] = self._source_paths(src)
@@ -550,7 +556,40 @@ class DLTrainer(TrainLoop):
             self._check_moves(s)
         return scales
 
+    def _check_key(self, s, kind):
+        """組の確認の結果の鍵：ファイルの名前・大きさ・更新時刻、形式、確認の設定（どれかが変われば作り直す）。"""
+        sig = {"v": 1, "kind": kind,
+               "files": [[os.path.realpath(p), os.path.getsize(p), os.stat(p).st_mtime_ns] for p in s["paths"]],
+               "scale_sample": self.t["scale_sample"], "seed": self.t["seed"],
+               "value": bool(s["value"]), "result": bool(s["result"])}
+        return hashlib.sha256(json.dumps(sig, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _cached(self, s, kind, compute):
+        """data.check_cache のとき、組の確認の結果（{"result_missing", "eval_scale"}）を保存・再利用する。"""
+        if not self.d["check_cache"]:
+            return compute()
+        path, key = check_cache_path(s["paths"]), self._check_key(s, kind)
+        hit = read_check_cache(path).get(key)
+        if hit is not None:
+            self.cache_hits[s["name"]] = "hit"
+            return hit
+        self.cache_hits[s["name"]] = "miss"
+        entry = compute()
+        write_check_cache(path, key, {**entry, "saved": time.time()})
+        return entry
+
     def _psv_scale(self, s, setting):
+        entry = self._cached(s, "dl_psv", lambda: self._psv_check(s))
+        if entry["result_missing"] and (s["result"] or s["value"]):
+            raise RuntimeError(f"組 {s['name']}：勝敗が欠損している（psv_stats）。DL の学習は勝敗を使うので、データを確かめる")
+        if not s["value"]:
+            return None
+        if setting is not None:
+            return setting
+        return entry["eval_scale"]
+
+    def _psv_check(self, s):
+        """PSV の組の確認：勝敗の欠損と、eval_scale の推定（設定によらず推定して、保存できるようにする）。"""
         t = self.t
         sample_path = os.path.join(tempfile.gettempdir(), f"shikibu_dl_scale_{s['name']}.psv")
         files = None
@@ -558,17 +597,15 @@ class DLTrainer(TrainLoop):
             files, count = sample_scale_positions(s["paths"], t["scale_sample"], t["seed"], sample_path)
             if count == 0:
                 raise RuntimeError(f"組 {s['name']} に局面が1つも無い")
+            missing = False
             if s["result"] or s["value"]:
-                stats = shikibu_feat.psv_stats(files)
-                if stats["result_missing"]:
-                    raise RuntimeError(f"組 {s['name']}：勝敗が欠損している（psv_stats）。DL の学習は勝敗を使うので、データを確かめる")
-            if not s["value"]:
-                return None
-            if setting is not None:
-                return setting
-            self.status.enter("eval_scale")
-            return float(shikibu_feat.estimate_eval_scale(files, sample=min(count, t["scale_sample"]),
-                                                         seed=t["seed"])["eval_scale"])
+                missing = bool(shikibu_feat.psv_stats(files)["result_missing"])
+            est = None
+            if s["value"] and not missing and (eval_scale_setting(s["eval_scale"]) is None or self.d["check_cache"]):
+                self.status.enter("eval_scale")
+                est = float(shikibu_feat.estimate_eval_scale(files, sample=min(count, t["scale_sample"]),
+                                                            seed=t["seed"])["eval_scale"])
+            return {"result_missing": missing, "eval_scale": est}
         finally:
             if files is not None and files != s["paths"] and os.path.exists(sample_path):
                 os.remove(sample_path)
@@ -577,6 +614,10 @@ class DLTrainer(TrainLoop):
         """hcpe の組の尺度：先頭の数十万局面から推定する（Python の実装。PSV の Rust の推定とは標本が違う）。"""
         if setting is not None:
             return setting
+        return self._cached(s, "dl_hcpe", lambda: {"result_missing": False,
+                                                   "eval_scale": self._hcpe_estimate(s)})["eval_scale"]
+
+    def _hcpe_estimate(self, s):
         self.status.enter("eval_scale")
         n = min(self.t["scale_sample"], 2_000_000)
         ld = shikibu_feat.BatchLoader(s["paths"], n, 0, 0, self.t["seed"], self.d["num_threads"],
@@ -826,7 +867,7 @@ class DLTrainer(TrainLoop):
     def _startup_fields(self):
         t = self.t
         return {"amp": t["amp"], "compile": t["compile"], "channels_last": t["channels_last"],
-                "optimizer": t["optimizer"]}
+                "optimizer": t["optimizer"], "check_cache": self.cache_hits or "off"}
 
     def _train_fields(self, out):
         loss, loss_p, loss_v, loss_r, lr = out
