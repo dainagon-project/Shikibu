@@ -24,6 +24,7 @@
 | `check_mode` | 文字列 | `"sample"` | 開始前の勝敗の確認に使う局面。`"sample"`（従来。`scale_sample` 以下の抜き出し）・`"probe"`（各ファイルの先頭・中央・末尾から `probe_records` 件ずつ。ファイルの大きさを先に検査する）・`"full"`（**全件**を読む。時間は全データに比例。数時間かかりうる）。M9 | M9（§S4） |
 | `probe_records` | 整数 | `3000` | `check_mode = "probe"` のとき、1 ファイルから読む局面数（3 ブロックに分ける）。3 以上 | M9 |
 | `check_cache` | 真偽値 | `false` | `true` なら、勝敗の確認と eval_scale の推定の結果を、データのフォルダの `shikibu_check_cache.json` に保存し、同じデータ（ファイルの名前・大きさ・更新時刻）と同じ確認の設定なら、次回から読むだけにする。変わったら作り直す。書けなくても学習は続ける | M9 |
+| `resume_data_check` | 真偽値 | `true` | 再開（`--resume`）のとき、学習データのファイルの名前と大きさが、checkpoint を作ったときと同じか確かめる。違えば、どのファイルが違うかを出して止める（同じファイル数で中身の違うデータに、黙って続けないため）。前の版の checkpoint（印が無い）は確かめない。`false` なら確かめずに、読み込み位置から続ける | — |
 | `shuffle_warm` | 整数 | `0` | 0 なら従来どおり（シャッフルバッファを満たしてから学習を始める）。`shuffle_buffer` 以下の値なら、その件数から学習を始め、バッチを出すたびに `batch_size` ずつバッファを増やして `shuffle_buffer` まで広げる（待ち時間の短縮）。学習の初めの数百ステップの並びが変わる | M9 |
 - `train_glob` も `train_paths` も空だと、`ValueError`（「data.train_paths か data.train_glob を指定する」）。
 - `train_glob` に当たるファイルが1つも無いと、`ValueError`（「学習データが1つも無い」）。
@@ -184,6 +185,7 @@ DL（方策と価値の 2 つの頭）の設定です。RayPair・HalfKP の設�
 | `shuffle_buffer` | 整数 | `0` | 学習中のシャッフル窓（局面数）。0 なら使わない |
 | `num_threads` | 整数 | `1` | 作業係の数（詰めた局面の作成）。`0` なら自動（論理コア数 − 1、最低 1） |
 | `check_cache` | 真偽値 | `false` | `true` なら、組ごとの勝敗の確認と eval_scale の推定の結果を、データのフォルダの `shikibu_check_cache.json` に保存し、同じデータ（ファイルの名前・大きさ・更新時刻）・同じ組の使い方（value・result）・同じ `scale_sample`・`seed` なら、次回から読むだけにする（NNUE の `check_cache` と同じファイルに、別の鍵で入る）。`start` の次の `startup` 行の `check_cache` に、組ごとの `hit`・`miss` が出る |
+| `resume_data_check` | 真偽値 | `true` | 再開のとき、組ごとの学習データ（ファイルの名前と大きさ）が checkpoint を作ったときと同じか確かめる。違えば止める。`false` なら確かめない |
 
 ### [model]
 

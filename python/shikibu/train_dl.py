@@ -34,7 +34,8 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   lr_factor, make_parser, pick_device, restore_rng, rng_state,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
                                   step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
-                                  TrainLoop, check_cache_path, read_check_cache, write_check_cache)
+                                  TrainLoop, check_cache_path, read_check_cache, write_check_cache,
+                                  data_fingerprint, check_resume_data)
 from shikibu.train_common import apply_quick
 from shikibu.train_common import load_config as _load_config
 
@@ -62,6 +63,7 @@ DEFAULTS = {
         "max_cached": 3,
         "shuffle_buffer": 0,
         "num_threads": 1,
+        "resume_data_check": True,  # 再開のとき、組ごとの学習データ（ファイルの名前と大きさ）が checkpoint を作ったときと同じか確かめる
         "check_cache": False,     # 開始前の確認（勝敗・eval_scale の推定）の結果を、データのフォルダに保存して次回から読むだけにする（NNUE と同じ）
     },
     "model": {"network": ""},
@@ -146,6 +148,8 @@ def validate(cfg):
         raise ValueError("output.out_dir を指定する")
     if not isinstance(d["check_cache"], bool):
         raise ValueError("data.check_cache は true か false")
+    if not isinstance(d["resume_data_check"], bool):
+        raise ValueError("data.resume_data_check は true か false")
     if not cfg["model"]["network"]:
         raise ValueError("model.network（dl_… の名前）を指定する")
     dl_networks.parse_dl(cfg["model"]["network"])
@@ -489,6 +493,10 @@ class DLTrainer(TrainLoop):
             self.step = ck["step"]
             self.states = ck["sources_state"] if "sources_state" in ck else [
                 {"epoch": ck["epoch"], "perm": ck.get("file_perm"), "loader_state": ck["loader_state"]}]
+            saved_fp = ck.get("data_files") or {}
+            for s in self.sources:
+                check_resume_data(saved_fp.get(s["name"]), data_fingerprint(s["paths"]),
+                                  d["resume_data_check"], what=f"組 {s['name']} の学習データ")
             for i, s in enumerate(self.sources):
                 st = self.states[i]
                 if st["perm"] is None:
@@ -763,6 +771,7 @@ class DLTrainer(TrainLoop):
             "rng": rng_state(),
             "file_perm": self.states[0]["perm"],
             "bad_records": self.bad_records,
+            "data_files": {s["name"]: data_fingerprint(s["paths"]) for s in self.sources},
         }
         sec = save_checkpoint(self.ckpt_path, state)
         self.last_save = time.monotonic()

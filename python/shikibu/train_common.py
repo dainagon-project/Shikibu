@@ -140,6 +140,32 @@ def save_checkpoint(path, state):
     return time.monotonic() - t0
 
 
+# ---------- 再開のときのデータの確かめ（NNUE・DL 共通）----------
+
+def data_fingerprint(paths):
+    """再開のときに同じデータかを確かめる印：ファイルの名前（パスの最後）と大きさ（バイト）を、設定の並びで。
+    Drive の再同期で変わりうる更新時刻と、置き場所（パス全体）は使わない。"""
+    return [[os.path.basename(p), os.path.getsize(p)] for p in paths]
+
+
+def check_resume_data(saved, current, enabled, what="学習データ"):
+    """checkpoint に書いた印（saved）と今のデータの印（current）を比べ、違えば理由を書いて止める。
+    saved が無い（前の版の checkpoint）か、enabled が False（data.resume_data_check = false）なら確かめない。"""
+    if not enabled or saved is None or [list(x) for x in saved] == [list(x) for x in current]:
+        return
+    old = {n: s for n, s in saved}
+    new = {n: s for n, s in current}
+    diffs = [f"無くなった {n}" for n in old if n not in new]
+    diffs += [f"増えた {n}" for n in new if n not in old]
+    diffs += [f"大きさが違う {n}（{old[n]} → {new[n]} バイト）" for n in old if n in new and old[n] != new[n]]
+    if not diffs:
+        diffs = ["ファイルの並びが違う"]
+    more = f" ほか {len(diffs) - 3} 件" if len(diffs) > 3 else ""
+    raise ValueError(f"{what}が、checkpoint を作ったときと違う（{'、'.join(diffs[:3])}{more}）。"
+                     "同じデータに戻して再開するか、別の out_dir で新しく始める。"
+                     "違うと分かったうえで、読み込み位置から続けるなら data.resume_data_check = false")
+
+
 # ---------- 開始前の確認の結果の保存（data.check_cache。NNUE・DL 共通）----------
 
 CHECK_CACHE_NAME = "shikibu_check_cache.json"  # データのフォルダに置く（*.psv には当たらない名前）

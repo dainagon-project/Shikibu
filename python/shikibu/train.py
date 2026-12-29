@@ -33,7 +33,7 @@ from shikibu.train_common import (PSV_BYTES, JsonlLog, PLACEHOLDER_KEYS, Status,
                                   resolve_auto, run_guarded, sample_scale_positions, seed_everything,
                                   step_timing, checkpoint_path, open_checkpoint, save_checkpoint, EpochReader,
                                   TrainLoop, CHECK_CACHE_NAME, CHECK_CACHE_KEEP, check_key, check_cache_path,
-                                  read_check_cache, write_check_cache)
+                                  read_check_cache, write_check_cache, data_fingerprint, check_resume_data)
 from shikibu.train_common import load_config as _load_config
 
 # CUDA で決定的な計算（use_deterministic_algorithms）を使うときに必要。torch の CUDA 初期化より前に設定する。
@@ -63,6 +63,7 @@ DEFAULTS = {
         "probe_files": 0,         # probe のとき、読むファイル数の上限（0 なら全ファイル。読む回数は 3 × この数）
         "check_cache": False,     # 確認の結果を、データのフォルダに保存して、次回から読むだけにする（M9）
         "shuffle_warm": 0,        # 0 は従来どおり（バッファを満たしてから学習）。>0 なら、この件数から学習を始める
+        "resume_data_check": True,  # 再開のとき、学習データ（ファイルの名前と大きさ）が checkpoint を作ったときと同じか確かめる
     },
     "model": {"network": "RayPair_v0Network", "ft_width": 0},  # ft_width 0 = 名前に合わせる（従来の名前なら 128）
     "train": {
@@ -148,6 +149,8 @@ def validate(cfg):
         raise ValueError("data.probe_files は 0 以上の整数（0 なら全ファイル）")
     if not isinstance(d["shuffle_warm"], int) or not 0 <= d["shuffle_warm"] <= d["shuffle_buffer"]:
         raise ValueError("data.shuffle_warm は 0 以上で、shuffle_buffer 以下の整数")
+    if not isinstance(d["resume_data_check"], bool):
+        raise ValueError("data.resume_data_check は true か false")
     if t["ft_forward"] not in ("dense", "sparse") or t["ft_grad"] not in ("dense", "sparse"):
         raise ValueError('train.ft_forward・ft_grad は "dense" か "sparse"')
     if t["ft_optimizer"] not in ("adamw", "lazy_adam"):
@@ -422,6 +425,7 @@ class Trainer(TrainLoop):
         self.ckpt_path = checkpoint_path(self.out_dir)
         self.lam = float(t["lam"])
         self.paths = train_paths(d)
+        self.data_fp = data_fingerprint(self.paths)
         self.saved_step = -1
         self.network = network_name(m)
         self.scale_used = None  # 勝敗の確認と推定に使った局面数（新規の学習でだけ決まる）
@@ -466,6 +470,7 @@ class Trainer(TrainLoop):
             self.optimizer.load_state_dict(ck["optimizer"])
             self.eval_scale, self.eval_scale_source = ck["eval_scale"], ck["eval_scale_source"]
             self.step, self.epoch, loader_state = ck["step"], ck["epoch"], ck["loader_state"]
+            check_resume_data(ck.get("data_files"), self.data_fp, d["resume_data_check"])
             # M3 の checkpoint には file_perm が無い。その場合は M3 と同じ並び（設定の順）で続ける
             self.perm = ck.get("file_perm", list(range(len(self.paths))))
             if sorted(self.perm) != list(range(len(self.paths))):
@@ -655,6 +660,7 @@ class Trainer(TrainLoop):
             "rng": rng_state(),
             "file_perm": self.perm,
             "bad_records": self.bad_records,
+            "data_files": self.data_fp,
         }
         sec = save_checkpoint(self.ckpt_path, state)  # 途中で切れても古い checkpoint.pt が残る
         self.last_save = time.monotonic()
