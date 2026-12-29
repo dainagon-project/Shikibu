@@ -97,6 +97,7 @@ PYTHONPATH=python python -m shikibu data estimate-scale <PSV のパス>...
 PYTHONPATH=python python -c "from shikibu import lab; lab.write_config(lab.make_config('halfkp_256x2-32-32_f', train_glob='<学習データ>/*.psv', out_dir='<出力>', val_path='<検証用>.psv'), 'my_lab.toml')"
 PYTHONPATH=python python -m shikibu train --config my_lab.toml
 PYTHONPATH=python python -m shikibu export --checkpoint <出力>/checkpoint.pt --out nn.bin   # 標準出力に FV_SCALE と EDITION が出る
+PYTHONPATH=python python -m shikibu export --checkpoint <DL の出力>/checkpoint.pt --out model.onnx   # DL は ONNX（pip install onnx onnxruntime）
 ```
 
 ### DL を学習する（Colab、M11）

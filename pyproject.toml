@@ -17,6 +17,7 @@ dependencies = ["numpy", "torch"]
 
 [project.optional-dependencies]
 dev = ["pytest", "cshogi", "maturin"]
+onnx = ["onnx", "onnxruntime"]   # DL の ONNX の書き出し（python -m shikibu export）
 
 [project.scripts]
 shikibu = "shikibu.cli:main"

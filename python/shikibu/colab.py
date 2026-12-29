@@ -203,6 +203,23 @@ def prepare_run(run, network="", data_glob="", val_path="", runs_dir=DEFAULT_RUN
     return path
 
 
+def _export_dl(out):
+    """DL の checkpoint を out/export/model.onnx に書き出す。onnx が無ければ入れる（Colab のランタイムに）。"""
+    try:
+        import onnx  # noqa: F401
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnx", "onnxruntime"], check=True)
+    from shikibu import export_dl
+    os.makedirs(os.path.join(out, "export"), exist_ok=True)
+    path = os.path.join(out, "export", "model.onnx")
+    r = export_dl.export_onnx(os.path.join(out, "checkpoint.pt"), path)
+    diff = "照合なし" if r["max_abs_diff"] is None else f"PyTorch との最大の差 {r['max_abs_diff']:.2e}"
+    print(f"書き出しました: {path}（{r['network']}、{r['step']} ステップ、{diff}）")
+    print("  入力 input (batch, 55, 9, 9) / 出力 policy (batch, 2187)・value (batch, 1)・result (batch, 1)")
+    return r
+
+
 def export_run(config_path, quick=False):
     """学習の結果を書き出す（NNUE：構造に合わせて nn.bin か .shk。DL はまだ書き出せない）。"""
     from shikibu import lab
@@ -211,9 +228,7 @@ def export_run(config_path, quick=False):
     if quick:
         out = os.path.join(out, "quick")
     if is_dl:
-        print("DL の書き出し（ONNX）はまだ作っていません。checkpoint.pt はここにあります:",
-              os.path.join(out, "checkpoint.pt"))
-        return None
+        return _export_dl(out)
     r = lab.export_run(out)
     if r["format"] is None:
         print("この構造はまだ書き出せません:", r["reason"])

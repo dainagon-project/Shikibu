@@ -206,7 +206,7 @@ DL（方策と価値の 2 つの頭を持つネットワーク）の学習の手
 
 - ノートブックは `notebooks/colab_dl.ipynb`。設定セルの `NETWORK` に、プリセット `A`（幅重視）・`B`（深さ重視）・`X2`（約 2 倍）、または `dl_…` の名前を書きます。
 - ひな形は `configs/colab_dl.toml`。既定は AdamW・バッチ 4096・bf16・`torch.compile`・channels_last・`max_minutes = 480`（1 回 8 時間で保存して終わる）。
-- 出力は `checkpoint.pt`・`log.jsonl`・`status.json`・`config.toml`。`.shk` や `nn.bin` の書き出しは、まだありません（ONNX の書き出しは M11.1。`docs/DL_BLOCKS.md` と `REPORT_M11.md` の引き継ぎを参照）。
+- 出力は `checkpoint.pt`・`log.jsonl`・`status.json`・`config.toml`。書き出しは ONNX です（`python -m shikibu export --checkpoint <出力>/checkpoint.pt --out model.onnx`。`colab_run.ipynb` の書き出しの節なら `<出力>/export/model.onnx`）。入力は `input`（バッチ, 55, 9, 9。`dl_features.expand` の特徴）、出力は `policy`（バッチ, 2187 の logit）・`value`（バッチ, 1、0〜1）・`result`（バッチ, 1、0〜1）。名前は `--input-name`・`--output-names` で使う側に合わせて変えられます。書いた後、onnxruntime で PyTorch と出力を照合します（`onnx`・`onnxruntime` が無ければ、ノートブックの書き出しの節が入れます）。
 - 節 8（速さの確認）は、学習の前に一度動かすと、プリセットごとの局面/秒が分かります（`tools/shk_speedcheck_dl.py`）。学習中に動かすと、学習の速さが落ちます。
 
 ### 8.1 手順
