@@ -204,12 +204,30 @@ pub fn features_from(pieces: &Pieces, persp: u8, version: u8, out: &mut Vec<u32>
     let occ = &occ[..n];
     out.clear();
 
-    // A1：盤上の駒（玉を含む）
-    for &(sq, pc) in occ {
-        out.push(pc as u32 * 81 + sq as u32);
-    }
+    // 特徴は A1 < A2 < B1 < B2 の範囲に分かれている。部分ごとに昇順にして順に書けば、全体が昇順になる。
+    // （全体をまとめて並べ替えるより速い。結果は同じ）
 
-    // A2：持ち駒（side 0 = 視点側、1 = 相手側）
+    // A1：盤上の駒（玉を含む）。値は 駒番号 × 81 ＋ マス。駒はマスの昇順に並んでいるので、
+    // 駒番号ごとに数えて置く（安定な数え上げの並べ替え）だけで昇順になる。
+    let mut cnt = [0usize; 28];
+    for &(_, pc) in occ {
+        cnt[pc as usize] += 1;
+    }
+    let mut at = [0usize; 28];
+    let mut sum = 0;
+    for (a, c) in at.iter_mut().zip(cnt.iter()) {
+        *a = sum;
+        sum += c;
+    }
+    let mut a1 = [0u32; 81];
+    for &(sq, pc) in occ {
+        let p = pc as usize;
+        a1[at[p]] = pc as u32 * 81 + sq as u32;
+        at[p] += 1;
+    }
+    out.extend_from_slice(&a1[..n]);
+
+    // A2：持ち駒（side 0 = 視点側、1 = 相手側）。この順に書くと昇順になる。
     let hands = [pieces.hands[persp as usize], pieces.hands[1 - persp as usize]];
     for (side, hand) in hands.iter().enumerate() {
         for h in 0..7 {
@@ -253,10 +271,12 @@ pub fn features_from(pieces: &Pieces, persp: u8, version: u8, out: &mut Vec<u32>
             last[line] = sq;
         }
     }
+    sort_pairs(&mut pairs[..np], regions);
     out.extend_from_slice(&pairs[..np]);
 
-    // B2：成っていない桂の利き先にある駒
+    // B2：成っていない桂の利き先にある駒（多くても桂 4 枚 × 2 なので、挿入で並べる）
     let b2 = B1_BASE + regions * B1_LOCAL;
+    let b2_start = out.len();
     for &(sq, pc) in occ {
         if pc != 2 && pc != 16 {
             continue;
@@ -274,55 +294,53 @@ pub fn features_from(pieces: &Pieces, persp: u8, version: u8, out: &mut Vec<u32>
             }
         }
     }
-
-    sort_features(out);
+    let tail = &mut out[b2_start..];
+    for i in 1..tail.len() {
+        let mut j = i;
+        while j > 0 && tail[j - 1] > tail[j] {
+            tail.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     Ok(())
 }
 
-/// 並べ替えの作業用の大きさ。これを超える特徴数は通常の並べ替えを使う。
-const SORT_STACK: usize = 256;
-
-/// 特徴の値は 2^18 未満なので、6 ビットずつ 3 回の基数ソートで昇順にする。
-/// 3 回ぶんのヒストグラムは、値を 1 回走査して同時に作る。
-fn sort_features(v: &mut Vec<u32>) {
+/// B1 の対（多くても 4 軸 × 81）を昇順にする。B1_BASE からの差（v0 は 2^14 未満、v1 は 2^17 未満）を、
+/// 7 ビットずつの基数ソートで並べる（2 回または 3 回）。ヒストグラムは 1 回の走査で同時に作る。
+fn sort_pairs(v: &mut [u32], regions: u32) {
     let n = v.len();
-    if n > SORT_STACK {
-        v.sort_unstable();
-        return;
-    }
-    let mut hist = [[0usize; 64]; 3];
-    let mut acc = 0u32;
+    let passes = if regions * B1_LOCAL <= 1 << 14 { 2 } else { 3 };
+    let mut hist = [[0u16; 128]; 3];
     for &x in v.iter() {
-        acc |= x;
-        hist[0][(x & 63) as usize] += 1;
-        hist[1][((x >> 6) & 63) as usize] += 1;
-        hist[2][((x >> 12) & 63) as usize] += 1;
+        let k = x - B1_BASE;
+        hist[0][(k & 127) as usize] += 1;
+        hist[1][((k >> 7) & 127) as usize] += 1;
+        hist[2][((k >> 14) & 127) as usize] += 1;
     }
-    if acc >> 18 != 0 {
-        v.sort_unstable();
-        return;
-    }
-    for h in hist.iter_mut() {
-        let mut sum = 0;
+    for h in hist.iter_mut().take(passes) {
+        let mut sum = 0u16;
         for c in h.iter_mut() {
             let k = *c;
             *c = sum;
             sum += k;
         }
     }
-    let mut tmp = [0u32; SORT_STACK];
+    let mut tmp = [0u32; 4 * 81];
     let tmp = &mut tmp[..n];
-    scatter(v, tmp, &mut hist[0], 0);
-    scatter(tmp, v, &mut hist[1], 6);
-    scatter(v, tmp, &mut hist[2], 12);
-    v.copy_from_slice(tmp);
+    radix_pass(v, tmp, &mut hist[0], 0);
+    radix_pass(tmp, v, &mut hist[1], 7);
+    if passes == 3 {
+        radix_pass(v, tmp, &mut hist[2], 14);
+        v.copy_from_slice(tmp);
+    }
 }
 
-/// `src` を `(x >> shift) & 63` の順に `dst` へ安定に並べ替える。`start` は各バケツの先頭位置。
-fn scatter(src: &[u32], dst: &mut [u32], start: &mut [usize; 64], shift: u32) {
+/// `src` を `((x − B1_BASE) >> shift) & 127` の順に `dst` へ安定に並べ替える。`start` は各バケツの先頭位置。
+fn radix_pass(src: &[u32], dst: &mut [u32], start: &mut [u16; 128], shift: u32) {
     for &x in src {
-        let b = ((x >> shift) & 63) as usize;
-        dst[start[b]] = x;
+        let b = (((x - B1_BASE) >> shift) & 127) as usize;
+        dst[start[b] as usize] = x;
         start[b] += 1;
     }
 }
+

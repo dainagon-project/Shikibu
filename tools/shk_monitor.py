@@ -29,22 +29,25 @@ def _cfg(path):
         return tomllib.load(f)
 
 
-def _out_dir(cfg):
-    return cfg["output"]["out_dir"]
+def _out_dir(cfg, config_path=None, quick=False):
+    """学習の出力フォルダ。out_dir が空なら設定ファイルのフォルダ、お試し（quick）なら その下の quick（学習器と同じ決め方）。"""
+    d = cfg["output"].get("out_dir") or (os.path.dirname(os.path.abspath(config_path)) if config_path else "")
+    return os.path.join(d, "quick") if quick else d
 
 
-def start(config_path, repo=REPO, force=False):
+def start(config_path, repo=REPO, force=False, quick=False):
     """学習を裏で開始する。すでに動いていれば何もしない。
 
     同じ出力フォルダで学習が実行中なら、学習器がロックで断り、watch に理由が出る。
     force=True のときは --force-unlock を付けて、実行中かもしれないロックも引き継ぐ（切断直後などに使う）。
+    quick=True のときは --quick を付けて、お試しの短い学習を <out_dir>/quick に出す（設定ファイルは書き換えない）。
     """
     global _proc, _manual_stop
     if _proc is not None and _proc.poll() is None:
         print("学習はすでに動いています（PID %d）。" % _proc.pid)
         return
     cfg = _cfg(config_path)
-    ck = os.path.join(_out_dir(cfg), "checkpoint.pt")
+    ck = os.path.join(_out_dir(cfg, config_path, quick), "checkpoint.pt")
     # 入口は 1 つ（python -m shikibu train）。NNUE と DL は学習器の側で、設定の model.network を見て振り分ける
     # （大文字・小文字を問わない。train_common.is_dl_config）
     cmd = [sys.executable, "-u", "-m", "shikibu", "train", "--config", config_path]
@@ -52,6 +55,8 @@ def start(config_path, repo=REPO, force=False):
         cmd.append("--resume")
     if force:
         cmd.append("--force-unlock")
+    if quick:
+        cmd.append("--quick")
     pp = os.path.join(repo, "python")
     env = dict(os.environ, PYTHONPATH=pp + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""))
     f = open(STDOUT, "a", encoding="utf-8")
@@ -113,11 +118,23 @@ def _cache_info(cfg):
     return files
 
 
-def status(config_path, now=None):
+def _end_phase(st, step, target):
+    """正常に終わった学習の状態の文字。end 行の stopped_by で、何で止まったかを書き分ける。"""
+    if step >= target:
+        return "完了"
+    if st.get("stopped_by") == "max_minutes":
+        return "停止（時間の上限 max_minutes に到達。続きは同じ設定でもう一度始めると再開します）"
+    return "停止"
+
+
+def status(config_path, now=None, quick=False):
     """進み具合をまとめた dict を返す（表示とは別に、数字だけ欲しいとき用）。"""
     cfg = _cfg(config_path)
-    T = cfg["train"]
-    rows = read_log(_out_dir(cfg))
+    out = _out_dir(cfg, config_path, quick)
+    rows = read_log(out)
+    # 学習器が実際に使った値（自動の値・お試しの上書きの後）は、log の start 行にある。無ければ設定ファイルの値
+    started = [r for r in rows if r.get("type") == "start" and isinstance(r.get("config"), dict)]
+    T = started[-1]["config"]["train"] if started else cfg["train"]
     target = int(T["max_steps"])
     total = int(T["total_steps"])
     batch = int(T["batch_size"])
@@ -128,21 +145,25 @@ def status(config_path, now=None):
     ends = [r for r in rows if r.get("type") == "end"]
     st = {"target_steps": target, "total_steps": total, "batch": batch, "trains": trains, "vals": vals,
           "eval_scale": starts[-1].get("eval_scale") if starts else None}
-    step = trains[-1]["step"] if trains else 0
+    # 今のステップ：train 行だけでなく、保存・検証・終わりの行も見る（log_every_steps より短い学習でも 0 にならない）
+    steps = [r["step"] for r in rows if r.get("type") in ("train", "save", "val", "end")
+             and isinstance(r.get("step"), int)]
+    step = max(steps) if steps else 0
     st["step"] = step
+    st["stopped_by"] = ends[-1].get("stopped_by") if ends else None
     st["frac"] = step / target if target else 0.0
     # 速度：直近の train 行から（局面/秒）
     recent = [r.get("positions_per_sec") for r in trains[-20:] if r.get("positions_per_sec")]
     pps = sum(recent) / len(recent) if recent else None
     st["pps"] = pps
-    st["eta"] = (target - step) * batch / pps if pps else None
+    st["eta"] = (target - step) * batch / pps if pps and not ends else None
     st["positions"] = step * batch
     st["epoch"] = trains[-1].get("epoch") if trains else None
     st["last_save"] = saves[-1]["step"] if saves else None
     alive = _proc is not None and _proc.poll() is None
     st["alive"] = alive
-    if ends and (not trains or ends[-1].get("step", -1) >= step) and not alive:
-        st["phase"] = "完了" if step >= target else "停止"
+    if ends and ends[-1].get("step", -1) >= step and not alive:
+        st["phase"] = _end_phase(st, step, target)
     elif not rows or not starts:
         st["phase"] = "準備中：データの確認・eval_scale の推定"
     elif not trains or (starts and trains and rows.index(starts[-1]) > rows.index(trains[-1])):
@@ -155,7 +176,7 @@ def status(config_path, now=None):
     else:
         st["phase"] = "学習中"
     # M4 以降の学習器は status.json に今の段階を書く。あればそれを優先する
-    sp = os.path.join(_out_dir(cfg), "status.json")
+    sp = os.path.join(out, "status.json")
     if os.path.exists(sp):
         try:
             with open(sp, encoding="utf-8") as f:
@@ -183,12 +204,12 @@ def status(config_path, now=None):
         if _manual_stop:
             st["phase"] = "停止（手動）"
         elif _proc.returncode == 0:
-            st["phase"] = "完了" if step >= target else "停止（max_steps に到達）"
+            st["phase"] = _end_phase(st, step, target)
         else:
             st["phase"] = f"異常終了（終了コード {_proc.returncode}）"
     elif _proc is None and st["phase"] not in ("完了", "停止", "エラーで終了"):
         # このノートブックから起動していない（ランタイムの再起動後など）。ログの更新時刻で判断する
-        p = sp if os.path.exists(sp) else os.path.join(_out_dir(cfg), "log.jsonl")
+        p = sp if os.path.exists(sp) else os.path.join(out, "log.jsonl")
         if os.path.exists(p) and st["phase"] not in ("完了", "エラーで終了"):
             idle = time.time() - os.path.getmtime(p)
             if idle > 600:
@@ -196,9 +217,9 @@ def status(config_path, now=None):
     return st
 
 
-def render(config_path, fig_path=None):
+def render(config_path, fig_path=None, quick=False):
     """進み具合の文字列を返し、fig_path を渡せば学習曲線の画像も保存する。"""
-    st = status(config_path)
+    st = status(config_path, quick=quick)
     lines = [
         f"状態：{st['phase']}",
         f"進捗：{_bar(st['frac'])} {100 * st['frac']:5.1f}%  （{st['step']:,} / {st['target_steps']:,} ステップ）",
@@ -208,6 +229,12 @@ def render(config_path, fig_path=None):
     ]
     if st["trains"]:
         lines.append(f"直近の損失：{st['trains'][-1]['loss']:.4f}   学習率：{st['trains'][-1].get('lr', 0):.2e}")
+        tr = st["trains"][-1]
+        if tr.get("data_wait_frac") is not None:
+            w = tr["data_wait_frac"]
+            why = "読み込みが律速" if w >= 0.2 else "計算が律速"
+            mem = f"   GPU メモリ（最大）：{tr['gpu_mem_gb']:.1f} GB" if tr.get("gpu_mem_gb") is not None else ""
+            lines.append(f"データ待ち：{100 * w:.0f}%（{why}の見込み）{mem}")
     if st["vals"]:
         v = st["vals"][-1]
         if "val_loss" in v:
@@ -248,14 +275,14 @@ def tail_stdout(n=15):
         return "".join(f.readlines()[-n:])
 
 
-def watch(config_path, interval=15):
+def watch(config_path, interval=15, quick=False):
     """進み具合を interval 秒ごとに更新して表示する。■停止ボタンで表示だけ止まる（学習は続く）。"""
     from IPython.display import Image, clear_output, display
     _japanese_font()
     fig = "/content/shk_progress.png"
     try:
         while True:
-            text, st = render(config_path, fig)
+            text, st = render(config_path, fig, quick=quick)
             clear_output(wait=True)
             print(text)
             if st["trains"] and os.path.exists(fig):
