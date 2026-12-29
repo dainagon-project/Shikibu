@@ -164,22 +164,23 @@ halfk…（`halfkp`・`halfka1`・`halfka2`・`halfkahm1`・`halfkahm2`）で、
 
 ## 4. `log.jsonl`（学習の記録）
 
-1行1 JSON です。`type` で行の種類を分けます。
+1行1 JSON です。`type` で行の種類を分けます。どの行にも、`type` と同じ値の `kind` も入ります（DL の log.jsonl と同じ形。`phase` 行も含む）。
 学習を再開すると、`start` 行が追記されます（ファイルは上書きされません）。
 
 | `type` | 書くとき | 項目 |
 |---|---|---|
 | `start` | 学習（または再開）の開始時に1回 | `step`・`epoch`・`resumed`（再開なら true）・`eval_scale`・`eval_scale_source`・`lam`・`network`・`device`・`n_files`・`scale_positions_used`（勝敗確認と推定に使った局面数）・`config`（設定全体） |
 | `phase` | 段階に入るとき（`prefetch`・`buffer_fill`・`train` だけ） | `name` |
-| `train` | `log_every_steps` ごと | `step`・`epoch`・`loss`・`lr`・`progress`（`step / max_steps`）・`eta_sec`（残り秒数の見込み）・`positions_per_sec`（直前の区間の速さ）・`elapsed_sec` |
-| `val` | `val_every_steps` ごと（`val_path` があるとき） | `step`・`val_loss`・`val_mse` |
-| `save` | 保存したとき | `step`・`epoch`・`reason`（`"periodic"` または `"final"`） |
+| `train` | `log_every_steps` ごと | `step`・`epoch`・`loss`・`lr`・`progress`（`step / max_steps`）・`eta_sec`（残り秒数の見込み）・`positions_per_sec`（直前の区間の速さ）・`elapsed_sec`・`data_wait_sec`・`data_wait_frac`・`gpu_mem_gb`（CUDA のとき） |
+| `val` | `val_every_steps` ごと（`val_path` があるとき） | `step`・`val_loss`・`val_mse`・`seconds`（検証にかかった秒数） |
+| `save` | 保存したとき | `step`・`epoch`・`reason`（`"periodic"` または `"final"`）・`seconds`（保存にかかった秒数） |
 | `cache` | 保存のたびと、コピーが進んだとき（`cache_dir` があるとき） | `step`・`epoch`・`copied`（前回から増えた分のコピーの記録のリスト）・`copied_total` |
 | `end` | 学習の終わりに1回 | `step`・`epoch`・`elapsed_sec` |
 
 - `copied` の1件は `{"file", "bytes", "seconds", "mb_per_s"}` です。`mb_per_s` の MB は 10⁶ バイトです。
 - `status.json` の段階（`data_check`・`eval_scale`）は、`log.jsonl` には書かれません（`start` より前のため）。
 - 監視ツールは、最後の `train` 行の速さ（直近 20 行の平均）から残り時間を計算します。
+- `data_wait_sec` は、直前の `train` 行から、学習の主スレッドが次のバッチ（ローダー）を待った秒数です（周回の境目のローダーの作り直しを含む。最初の区間は `train` 段階の始めから数える）。`data_wait_frac` はその割合で、大きいほど GPU（CPU のときは計算）がデータを待っています（読み込みが律速）。小さければ計算が律速です。監視ツールは 20% 以上を「読み込みが律速」と表示します。
 
 確かめた例（20 ステップの確認用の学習）：`start`・`phase`×3・`save`×2・`cache`×2・`train`×4・`end`×1 の行が書かれました。
 
@@ -335,15 +336,15 @@ PSV の 1 局面を、55 チャンネルの代わりに次の形で渡します�
 
 ### 8.3 log.jsonl（DL）
 
-1 行 1 JSON。**各行は `type` と `kind` の両方に同じ値を持ちます**（`type` は `shk_monitor` と今の学習器に合わせたもの、`kind` は受け入れテストの名前）。`phase` 行だけは `type` と `name` のみです。
+1 行 1 JSON。**各行は `type` と `kind` の両方に同じ値を持ちます**（`type` は `shk_monitor` と今の学習器に合わせたもの、`kind` は受け入れテストの名前。NNUE の log.jsonl も同じ）。`phase` 行は `type`・`kind`・`name` です。
 
 | `kind` | 書くとき | 項目 |
 |---|---|---|
 | `start` | 学習（または再開）の開始時 | `step`・`epoch`・`resumed`・`eval_scale`・`eval_scale_source`・`network`・`device`・`n_files`・`config` |
 | `startup` | 学習の 1 ステップ目の前（段階の時間） | `seconds`（`data_check` の秒数など）・`amp`・`compile`・`channels_last`・`optimizer` |
-| `train` | `log_every_steps` ごと | `step`・`epoch`・`loss`・`loss_p`・`loss_v`・`loss_r`・`lr`・`bad_records`・`progress`・`positions_per_sec`・`elapsed_sec` |
-| `val` | `val_every_steps` ごと、と終わりに | `step`・`source`（`"psv"` か `"hcpe"`）・`n`・`policy_acc`（2187 全体の argmax。合法手で絞らない）・`loss_p`・`value_mse`・`result_acc`（引き分けを除く） |
-| `save` | 保存したとき | `step`・`epoch`・`reason`（`"periodic"` または `"final"`） |
+| `train` | `log_every_steps` ごと | `step`・`epoch`・`loss`・`loss_p`・`loss_v`・`loss_r`・`lr`・`bad_records`・`progress`・`positions_per_sec`・`elapsed_sec`・`data_wait_sec`・`data_wait_frac`・`gpu_mem_gb`（CUDA のとき） |
+| `val` | `val_every_steps` ごと、と終わりに | `step`・`source`（`"psv"` か `"hcpe"`）・`n`・`policy_acc`（2187 全体の argmax。合法手で絞らない）・`loss_p`・`value_mse`・`result_acc`（引き分けを除く）・`seconds` |
+| `save` | 保存したとき | `step`・`epoch`・`reason`（`"periodic"` または `"final"`）・`seconds` |
 | `end` | 学習の終わり | `step`・`epoch`・`elapsed_sec`・`stopped_by`（`"max_steps"` または `"max_minutes"`） |
 
 `status.json` と `train.lock` の形は RayPair・HalfKP と同じです（§5・§5b）。段階の名前は `data_check`・`eval_scale`・`buffer_fill`・`train`・`done`・`error`。
