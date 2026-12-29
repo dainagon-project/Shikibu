@@ -383,10 +383,14 @@ class Status:
 
 
 class JsonlLog:
+    """log.jsonl を 1 行ずつ書く。どの行にも "type" と "kind"（同じ値）を入れる（NNUE・DL で同じ形）。"""
+
     def __init__(self, path):
         self.f = open(path, "a", encoding="utf-8")
 
     def write(self, rec):
+        if "type" in rec and "kind" not in rec:
+            rec = {**rec, "kind": rec["type"]}
         self.f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         self.f.flush()
 

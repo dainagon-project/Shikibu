@@ -164,7 +164,7 @@ halfk…（`halfkp`・`halfka1`・`halfka2`・`halfkahm1`・`halfkahm2`）で、
 
 ## 4. `log.jsonl`（学習の記録）
 
-1行1 JSON です。`type` で行の種類を分けます。
+1行1 JSON です。`type` で行の種類を分けます。どの行にも、`type` と同じ値の `kind` も入ります（DL の log.jsonl と同じ形。`phase` 行も含む）。
 学習を再開すると、`start` 行が追記されます（ファイルは上書きされません）。
 
 | `type` | 書くとき | 項目 |
@@ -336,7 +336,7 @@ PSV の 1 局面を、55 チャンネルの代わりに次の形で渡します�
 
 ### 8.3 log.jsonl（DL）
 
-1 行 1 JSON。**各行は `type` と `kind` の両方に同じ値を持ちます**（`type` は `shk_monitor` と今の学習器に合わせたもの、`kind` は受け入れテストの名前）。`phase` 行だけは `type` と `name` のみです。
+1 行 1 JSON。**各行は `type` と `kind` の両方に同じ値を持ちます**（`type` は `shk_monitor` と今の学習器に合わせたもの、`kind` は受け入れテストの名前。NNUE の log.jsonl も同じ）。`phase` 行は `type`・`kind`・`name` です。
 
 | `kind` | 書くとき | 項目 |
 |---|---|---|
